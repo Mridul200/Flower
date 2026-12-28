@@ -1,0 +1,2202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#030812">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="preload" href="song.mp3" as="fetch" crossorigin="anonymous" fetchpriority="high">
+<title>&#10052;</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #030812;
+    touch-action: manipulation;
+    user-select: none; -webkit-user-select: none;
+  }
+  canvas#gl {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    display: block; cursor: grab;
+  }
+  canvas#gl:active { cursor: grabbing; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<audio id="bgm" src="song.mp3" loop preload="auto" playsinline></audio>
+
+<script>
+(() => {
+"use strict";
+
+// ------------------------------------------------------------------ timeline
+const T_END = 982 / 60;          // 16.37 s (18 beats at 66 BPM)
+const BEAT = T_END / 18;
+const T_HIT = 0.36;
+const OPEN0 = 0.60, OPEN1 = 1.55;
+const BEATS = [0, 1, 2].map(k => T_HIT + (4 + 2 * k) * BEAT);
+const T_LIGHT = BEATS[2] + 0.92;
+const T_FREE = 9.85;
+const T_GATHER = 12.0;
+const SOLID0 = 14.15, SOLID1 = 15.2;
+const T_DROP = T_END - 0.45;
+const FIELD_END = 16.0;
+const TAN = 0.485, SHIFT = 0.10;
+const HEART = [0, 0.24, 0];
+const LENGTH = 1.22;
+const AXIS = norm3([0.38, 0.92, 0.05]);
+const TIP = [0, -0.02, 0];
+const DROP_HEIGHT = 0.85;
+const SNOW_TOP = 8.0;
+
+// ------------------------------------------------------------------ small math
+function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
+function ease(a, b, x) { const k = clamp((x - a) / (b - a), 0, 1); return k * k * (3 - 2 * k); }
+function add3(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function mul3(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
+function dot3(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function cross3(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function len3(a) { return Math.hypot(a[0], a[1], a[2]); }
+function norm3(a) { const l = len3(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+function interp(x, xs, ys) {
+  if (x <= xs[0]) return ys[0];
+  for (let i = 0; i < xs.length - 1; i++) {
+    if (x <= xs[i + 1]) {
+      const f = (x - xs[i]) / (xs[i + 1] - xs[i]);
+      return ys[i] + (ys[i + 1] - ys[i]) * f;
+    }
+  }
+  return ys[ys.length - 1];
+}
+function curve(t, kv) {
+  const n = kv.length;
+  if (t <= kv[0][0]) return kv[0][1];
+  if (t >= kv[n - 1][0]) return kv[n - 1][1];
+  const h = [], d = [], m = new Array(n).fill(0);
+  for (let i = 0; i < n - 1; i++) {
+    h[i] = kv[i + 1][0] - kv[i][0];
+    d[i] = (kv[i + 1][1] - kv[i][1]) / h[i];
+  }
+  for (let i = 1; i < n - 1; i++) {
+    const p = Math.max(d[i - 1] * d[i], 0);
+    m[i] = p === 0 ? 0 : (2 * p) / (d[i - 1] + d[i]);
+  }
+  let i = 0;
+  while (i < n - 2 && t > kv[i + 1][0]) i++;
+  const s = (t - kv[i][0]) / h[i];
+  const u = m[i] * h[i], v = m[i + 1] * h[i], e = kv[i + 1][1] - kv[i][1];
+  const r = u + v - 2 * e;
+  return kv[i][1] + s * (u + s * (e - u - r + s * r));
+}
+function grown(t) {
+  return interp(t, [0.72, 1.15, 1.75, 2.35, 3.70], [0, 0.36, 0.68, 1.15, 2.2]);
+}
+function frostReach(t) {
+  if (t < T_HIT) return 0;
+  return 3.5 * (1 - Math.exp(-(t - T_HIT) / 0.55)) * (1 - ease(10.3, 11.9, t));
+}
+function waveTime(r, start) {
+  const a = 3.3, b = 1.1;
+  return start + (Math.sqrt(b * b + 4 * a * Math.max(r - 0.3, 0)) - b) / (2 * a);
+}
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function gauss(r) {
+  const u = Math.max(1e-6, r()), v = r();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(6.2831853 * v);
+}
+
+// ------------------------------------------------------------------ presets
+const PRESETS = {
+  low:    { scale: 0.52, grainsPerPetal: 420,  heartGrains: 60,  frostPts: 2400,  fieldCount: 160, field3D: 14, snow: 280,  gemSteps: 10, gemBounces: 2, gemDisp: 0, mtnSteps: 22, bloom: 2, vor2: 0 },
+  medium: { scale: 0.78, grainsPerPetal: 1100, heartGrains: 140, frostPts: 6500,  fieldCount: 250, field3D: 32, snow: 640,  gemSteps: 15, gemBounces: 3, gemDisp: 0, mtnSteps: 36, bloom: 3, vor2: 0 },
+  high:   { scale: 0.94, grainsPerPetal: 2400, heartGrains: 280, frostPts: 12000, fieldCount: 336, field3D: 64, snow: 1200, gemSteps: 22, gemBounces: 4, gemDisp: 1, mtnSteps: 54, bloom: 4, vor2: 1 },
+};
+
+const isMobile = /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent) ||
+                 (navigator.maxTouchPoints > 1 && Math.min(screen.width, screen.height) < 1024);
+
+// ------------------------------------------------------------------ WebGL2 init
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl2", {
+  antialias: false, alpha: false, depth: false, stencil: false,
+  powerPreference: "high-performance", preserveDrawingBuffer: false,
+});
+if (!gl) {
+  throw new Error("WebGL2 not available");
+}
+
+const extCBF = gl.getExtension("EXT_color_buffer_float");
+const extCBHF = gl.getExtension("EXT_color_buffer_half_float");
+const extLinearHalf = gl.getExtension("OES_texture_half_float_linear");
+const useHalf = !!(extCBF || extCBHF);
+const hdrIF = useHalf ? gl.RGBA16F : gl.RGBA8;
+const hdrType = useHalf ? (extCBF ? gl.HALF_FLOAT : gl.HALF_FLOAT) : gl.UNSIGNED_BYTE;
+const hdrFilter = (useHalf && !extCBF && !extLinearHalf) ? gl.NEAREST : gl.LINEAR;
+
+let gpuName = "";
+try {
+  const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+  gpuName = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+} catch { gpuName = "GPU"; }
+
+function autoQuality() {
+  const s = (gpuName || "").toLowerCase();
+  const cores = navigator.hardwareConcurrency || 4;
+  if (isMobile || /mali|adreno|powervr|swiftshader|llvmpipe|software/.test(s)) {
+    return (cores >= 8 && Math.min(screen.width, screen.height) >= 700) ? "medium" : "low";
+  }
+  if (/intel|uhd|iris|hd graphics|apple|vega|radeon\(tm\) graphics/.test(s)) return "medium";
+  if (/rtx|gtx|rx 6|rx 7|rx 8|arc /.test(s)) return "high";
+  return "medium";
+}
+
+function compile(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(sh), src);
+    throw new Error("Shader compile error");
+  }
+  return sh;
+}
+function makeProgram(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    console.error(gl.getProgramInfoLog(p));
+    throw new Error("Program link error");
+  }
+  const uniforms = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(p, i);
+    const name = info.name.replace(/\[0\]$/, "");
+    uniforms[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u: uniforms };
+}
+
+// ------------------------------------------------------------------ procedural geometry
+function buildFlower() {
+  const g = rng(21);
+  const parts = [];
+  const tris = []; // per vertex: pos(3), nrm(3), st(2), partIdx(1), flags(1: bit0=hot, bit1=front), tone(1)
+
+  function pushTri(a, b, c, na, nb, nc, sta, stb, stc, partIdx, hot, front, tone) {
+    const vs = [[a, na, sta], [b, nb, stb], [c, nc, stc]];
+    const flag = (hot ? 1 : 0) + (front ? 2 : 0);
+    for (const [p, n, st] of vs) {
+      tris.push(p[0], p[1], p[2], n[0], n[1], n[2], st[0], st[1], partIdx, flag, tone);
+    }
+  }
+
+  function addFacets(P, faces, st, hot, front, partIdx, outward) {
+    const smooth = P.map(() => [0, 0, 0]);
+    const flat = faces.map(q => {
+      const p0 = P[q[0]], p1 = P[q[1]], p2 = P[q[2]];
+      const n = norm3(q.length === 4 ? cross3(sub3(p2, p0), sub3(P[q[3]], p1)) : cross3(sub3(p1, p0), sub3(p2, p0)));
+      for (const i of q) {
+        smooth[i][0] += n[0]; smooth[i][1] += n[1]; smooth[i][2] += n[2];
+      }
+      return n;
+    });
+    const sn = smooth.map(v => norm3(v));
+    for (let f = 0; f < faces.length; f++) {
+      const q = faces[f], n = flat[f], tone = g();
+      const ts = q.length === 4 ? [[0, 1, 2], [0, 2, 3]] : [[0, 1, 2]];
+      for (const t of ts) {
+        const a = q[t[0]], b = q[t[1]], c = q[t[2]];
+        const s = (st[a][0] + st[b][0] + st[c][0]) / 3;
+        const mid = mul3(add3(add3(P[a], P[b]), P[c]), 1 / 3);
+        const k = dot3(n, outward(mid, s)) < 0 ? -1 : 1;
+        pushTri(
+          P[a], P[b], P[c],
+          mul3(sn[a], k), mul3(sn[b], k), mul3(sn[c], k),
+          st[a], st[b], st[c], partIdx, hot, front, tone
+        );
+      }
+    }
+  }
+
+  function buildPetal(yaw, length, width, tilt, curl, base, thick, partIdx) {
+    const S = [0, 0.16, 0.37, 0.56, 0.73, 0.88, 1.0].map((v, i) => i > 0 && i < 6 ? v + (g() - 0.5) * 0.05 : v);
+    const U = [-1, -0.55, (g() - 0.5) * 0.24, 0.55, 1];
+    const rows = S.length;
+    const fr = [Math.cos(yaw), 0, Math.sin(yaw)];
+    const sd = [-fr[2], 0, fr[0]];
+    const up = [0, 1, 0];
+    const lean = gauss(g) * 0.03;
+    const wCurve = [0.17, 0.36, 0.72, 0.93, 1.0, 0.66, 0.02];
+    const sCurve = [0, 0.16, 0.37, 0.56, 0.73, 0.88, 1];
+    const aXs = [0, 0.34, 0.40, 0.70, 0.76, 1];
+    const aYs = [0, 0.12, 0.45, 0.55, 0.88, 1];
+    const angle = s => tilt + curl * interp(s, aXs, aYs);
+    const wide = s => width * interp(s, sCurve, wCurve);
+    function spine(s) {
+      let x = 0, y = 0;
+      const steps = 16;
+      for (let i = 0; i < steps; i++) {
+        const a = angle(((i + 0.5) / steps) * s);
+        x += Math.cos(a) * length * s / steps;
+        y += Math.sin(a) * length * s / steps;
+      }
+      const a = angle(s);
+      return [
+        add3(add3(mul3(fr, base + x), mul3(up, y + 0.03)), mul3(sd, lean * length * s * s)),
+        add3(mul3(fr, -Math.sin(a)), mul3(up, Math.cos(a))),
+      ];
+    }
+    const twist = (g() - 0.5) * 0.16, roll = 0.16, skew = g() < 0.5 ? -1 : 1;
+    const P = [], st = [];
+    const jScale = [0, 0.72, 1.0, 0.68, 0];
+    const sSkew = [0, 0.06, -0.05, 0.05, 0];
+    for (const front of [1, 0]) {
+      for (let i = 0; i < rows; i++) {
+        const s = S[i];
+        for (let j = 0; j < 5; j++) {
+          const u = U[j];
+          const inner = i > 0 && i < rows - 1 && j > 0 && j < 4;
+          const uu = u + (inner ? (g() - 0.5) * 0.14 : 0);
+          const [c, n] = spine(s + (inner ? sSkew[j] * skew : 0));
+          const w = wide(s) * (1 + ((j === 0 || j === 4) && i > 0 && i < rows - 1 ? (g() - 0.5) * 0.1 : 0));
+          const z = (front ? thick : -thick * 0.55) * jScale[j] * (1 - 0.7 * s) * (i ? 1 : 0.6);
+          const cup = 0.26 * w * Math.pow(Math.abs(uu), 1.5);
+          P.push(add3(add3(c, mul3(sd, w * uu)), mul3(n, z + cup + (twist * s + roll) * uu * w)));
+          st.push([s, uu]);
+        }
+      }
+    }
+    const half = rows * 5;
+    const faces = [];
+    for (let i = 0; i < rows - 1; i++) {
+      for (let j = 0; j < 4; j++) {
+        faces.push([i * 5 + j, i * 5 + j + 1, (i + 1) * 5 + j + 1, (i + 1) * 5 + j]);
+      }
+    }
+    addFacets(P.slice(0, half), faces, st.slice(0, half), 0, 1, partIdx, (_, s) => spine(s)[1]);
+    addFacets(P.slice(half), faces, st.slice(half), 0, 0, partIdx, (_, s) => mul3(spine(s)[1], -1));
+  }
+
+  function buildNeedle(o, d, length, radius, partIdx) {
+    d = norm3(d);
+    const a = norm3(cross3(d, [0.3, 0.2, 1.0]));
+    const b = cross3(d, a);
+    const P = [o], st = [[0, 0]];
+    for (const [h, r] of [[0.12, 0.85], [0.66, 1.0]]) {
+      for (let k = 0; k < 6; k++) {
+        const f = k * Math.PI / 3;
+        P.push(add3(add3(o, mul3(d, length * h)), mul3(add3(mul3(a, Math.cos(f)), mul3(b, Math.sin(f))), radius * r)));
+        st.push([h, k / 6]);
+      }
+    }
+    P.push(add3(add3(o, mul3(d, length)), mul3(a, radius * 0.15)));
+    st.push([1, 0]);
+    const faces = [];
+    for (let k = 0; k < 6; k++) {
+      const n = (k + 1) % 6;
+      faces.push([0, 1 + k, 1 + n], [1 + k, 1 + n, 7 + n, 7 + k], [7 + k, 7 + n, 13]);
+    }
+    const mid = add3(o, mul3(d, length * 0.5));
+    addFacets(P, faces, st, 1, 1, partIdx, c => sub3(c, mid));
+  }
+
+  const rings = [
+    [6, 1.00, 0.27, 30, 9, 14, 0.0],
+    [6, 0.84, 0.27, 52, 33, 44, 0.594],
+    [5, 0.56, 0.25, 75, 57, 126, 1.09],
+  ];
+  rings.forEach(([n, size, wide, t0, t1, off, bornBase], ring) => {
+    for (let k = 0; k < n; k++) {
+      let length = size * (1 + 0.055 * gauss(g));
+      let a0 = t0 + gauss(g) * 2.5, a1 = t1 + gauss(g) * 4;
+      if (ring === 0 && k === 2) length *= 0.88;
+      if (ring === 0 && k === 5) a1 -= 8;
+      if (ring === 1 && k === 3) { a0 += 4; a1 += 14; }
+      const yaw = (off + k * 360 / n + gauss(g) * 2.5) * Math.PI / 180;
+      const late = 0.05 * g();
+      const idx = parts.length;
+      const start = tris.length / 11;
+      buildPetal(yaw, length, length * wide, a0 * Math.PI / 180, (a1 - a0) * Math.PI / 180,
+                 [0.07, 0.05, 0.045][ring], [0.045, 0.042, 0.036][ring], idx);
+      parts.push({ kind: "petal", yaw, ring, born: bornBase + late, free: [0, 0.28, 0.56][ring] + 2 * late, start, count: tris.length / 11 - start });
+    }
+  });
+  for (let k = 0; k < 11; k++) {
+    const f = k * 2.39996 + 0.3;
+    const lean = (5 + 30 * Math.sqrt(k / 11)) * Math.PI / 180;
+    const r = 0.028 * Math.sqrt(k);
+    const o = [Math.cos(f) * r, 0.05, Math.sin(f) * r];
+    const d = [Math.sin(lean) * Math.cos(f), Math.cos(lean), Math.sin(lean) * Math.sin(f)];
+    const idx = parts.length;
+    const start = tris.length / 11;
+    buildNeedle(o, d, 0.44 - 0.012 * k + 0.05 * g(), 0.024, idx);
+    parts.push({ kind: "heart", yaw: f, ring: 3, born: 0.95 + k * 0.03, free: 1.0, start, count: tris.length / 11 - start });
+  }
+
+  // frost branch segments on the lake ice
+  const frostSegs = [];
+  function branch(q, a, length, level, t0) {
+    const n = level === 0 ? 5 : 3;
+    for (let i = 0; i < n; i++) {
+      const a2 = a + (g() - 0.5) * 0.26;
+      const e = [q[0] + Math.cos(a2) * length / n, q[1] + Math.sin(a2) * length / n];
+      frostSegs.push([q[0], q[1], e[0], e[1], t0 + (i / n) * length, level]);
+      if (level < 2 && i > 0) {
+        for (const side of [-1, 1]) {
+          if (g() < 0.78) {
+            branch(e, a2 + side * (0.9 + g() * 0.25), length * (level === 0 ? 0.36 : 0.42) * (1 - 0.12 * i), level + 1, t0 + ((i + 1) / n) * length);
+          }
+        }
+      }
+      q = e;
+    }
+  }
+  const fa = g();
+  for (let k = 0; k < 7; k++) branch([0, 0], fa + k * Math.PI * 2 / 7 + (g() - 0.5) * 0.4, 1.2 + g() * 1.1, 0, 0);
+
+  return { parts, tris: new Float32Array(tris), frostSegs };
+}
+
+function buildGrains(flower, petalCount, heartCount) {
+  const g = rng(3);
+  const data = []; // pos(3), part(1), st(2), rnd(2), goal(3), rank(1), hot(1), free(1), born(1), pad(1)
+  const stride = 11;
+  const tv = flower.tris;
+
+  for (let p = 0; p < flower.parts.length; p++) {
+    const m = flower.parts[p];
+    const hot = m.kind === "heart";
+    const n = hot ? heartCount : petalCount;
+    const valid = [];
+    for (let t = m.start; t < m.start + m.count; t += 3) {
+      const flag = tv[t * stride + 9];
+      if (hot || flag >= 1.5) valid.push(t);
+    }
+    for (let i = 0; i < n; i++) {
+      const t = valid[Math.floor(g() * valid.length)];
+      let u = g(), v = g();
+      if (u + v > 1) { u = 1 - u; v = 1 - v; }
+      const w = 1 - u - v;
+      const o0 = t * stride, o1 = (t + 1) * stride, o2 = (t + 2) * stride;
+      const px = tv[o0] * w + tv[o1] * u + tv[o2] * v;
+      const py = tv[o0 + 1] * w + tv[o1 + 1] * u + tv[o2 + 1] * v;
+      const pz = tv[o0 + 2] * w + tv[o1 + 2] * u + tv[o2 + 2] * v;
+      const s = tv[o0 + 6] * w + tv[o1 + 6] * u + tv[o2 + 6] * v;
+      const uu = tv[o0 + 7] * w + tv[o1 + 7] * u + tv[o2 + 7] * v;
+      let gx, gy, gz, rank;
+      if (hot) {
+        const hh = g(), k = Math.floor(g() * 3), f = g() * Math.PI * 2;
+        const rr = 0.10 * [1, 0.7, 0.4][k] * Math.pow(Math.sin(Math.PI * Math.pow(hh, 0.62)), 0.8);
+        gx = rr * Math.cos(f); gy = -0.29 + hh * [0.4, 0.44, 0.47][k]; gz = rr * Math.sin(f);
+        rank = g() * 0.25;
+      } else {
+        const hh = g(), f = Math.floor(g() * 6) * Math.PI / 3 + 0.35 + (g() - 0.5) * 0.18;
+        const rad = hh < 0.25 ? 0.21 * (hh / 0.25) : hh > 0.75 ? 0.21 * ((1 - hh) / 0.25) : 0.21;
+        gx = rad * Math.cos(f) + gauss(g) * 0.012;
+        gy = (hh - 0.5) * 1.15;
+        gz = rad * Math.sin(f) + gauss(g) * 0.012;
+        rank = 0.10 + 0.40 * hh + 0.16 * g();
+      }
+      const free = T_FREE + m.free + (1 - s) * 0.6 + 0.10 * Math.sin(s * 17 + p * 2.1) * Math.cos(uu * 5 + p);
+      data.push(px, py, pz, p, s, uu, g(), g(), gx, gy, gz, rank, hot ? 1 : 0, free, m.born, 0);
+    }
+  }
+  return new Float32Array(data);
+}
+
+function buildFrost(segs, totalPts) {
+  const g = rng(9);
+  const out = [];
+  const haze = Math.floor(totalPts * 0.25);
+  const perSeg = Math.max(4, Math.floor((totalPts - haze) / segs.length));
+  for (const s of segs) {
+    const len = Math.hypot(s[2] - s[0], s[3] - s[1]);
+    const n = Math.max(4, Math.floor(perSeg * (0.4 + len * 1.4)));
+    for (let i = 0; i < n; i++) {
+      const f = g();
+      const spread = g() < 0.75 ? 0.004 : 0.018;
+      out.push(
+        s[0] + (s[2] - s[0]) * f + gauss(g) * spread,
+        s[1] + (s[3] - s[1]) * f + gauss(g) * spread,
+        s[4] + f * len,
+        s[5]
+      );
+    }
+  }
+  for (let i = 0; i < haze; i++) {
+    const r = 2.0 * Math.pow(g(), 0.75), a = g() * Math.PI * 2;
+    out.push(r * Math.cos(a), r * Math.sin(a), r * 1.05 + 0.1, 9.0);
+  }
+  return new Float32Array(out);
+}
+
+function buildField(count) {
+  const g = rng(12);
+  const P = [];
+  let tries = 0;
+  while (P.length < count && tries < count * 800) {
+    tries++;
+    const r = 2.2 + 24 * Math.pow(g(), 0.72);
+    const a = r > 6 ? gauss(g) * 0.65 : (g() - 0.5) * 4.0;
+    const x = r * Math.sin(a), z = -r * Math.cos(a);
+    const s = (0.30 + g() * 0.52) * (r > 3.2 ? 1.0 : 0.62);
+    if (z > -0.3 && Math.abs(x) < 1.9) continue;
+    let ok = Math.hypot(x, z) > 1.25 + s;
+    if (ok) {
+      for (const q of P) {
+        if (Math.hypot(x - q[0], z - q[1]) <= 0.96 * (s + q[2])) { ok = false; break; }
+      }
+    }
+    if (ok) P.push([x, z, s, g() * 6.283]);
+  }
+  const maxR = Math.max(1, ...P.map(q => Math.hypot(q[0], q[1])));
+  const out = [];
+  for (const [x, z, s, yaw] of P) {
+    const R = Math.hypot(x, z);
+    const born = waveTime(R, BEATS[0] + 0.12) + g() * 0.12;
+    const free = 9.35 + 0.75 * (1 - R / maxR) + g() * 0.25;
+    out.push(x, z, s, yaw, born, free, g(), 0);
+  }
+  return new Float32Array(out);
+}
+
+function buildSnow(count) {
+  const g = rng(14);
+  const out = []; // pos(3), size(1), phase(3), spin(1), sway(2), turns(2)
+  for (let i = 0; i < count; i++) {
+    out.push(
+      (g() - 0.5) * 22, g() * SNOW_TOP, -22 + g() * 28.5,
+      3.2 + 8.0 * Math.pow(g(), 3),
+      g() * 6.283, g() * 6.283, g() * 6.283,
+      [-2, -1, 1, 2][Math.floor(g() * 4)],
+      0.06 + g() * 0.16, 0.06 + g() * 0.16,
+      1 + Math.floor(g() * 3), 1 + Math.floor(g() * 3)
+    );
+  }
+  return new Float32Array(out);
+}
+
+// ------------------------------------------------------------------ camera & crystal motion
+function camera(t) {
+  const el = curve(t, [[0, 45.6], [2.5, 45.6], [6.3, 11.0], [9.8, 8.2], [12.7, 45.6]]) * Math.PI / 180;
+  const dist = curve(t, [[0.6, 4.65], [2.6, 4.60], [3.7, 4.45], [6.6, 6.2], [9.8, 6.9], [12.7, 4.65]]);
+  const up = curve(t, [[2.7, 0.20], [6.4, 0.78], [9.8, 0.88], [12.7, 0.20]]);
+  const yaw = 0.20 * Math.sin(2 * Math.PI * (t / T_END - 0.10)) +
+              curve(t, [[2.9, 0], [6.4, -0.20], [9.6, 0.06], [12.4, 0]]);
+  const q = t - T_HIT;
+  const jolt = q > 0 ? 0.022 * Math.exp(-q / 0.09) * Math.cos(q * 40) : 0;
+  const at = [0, up + jolt, 0];
+  const eye = add3(at, mul3([Math.sin(yaw) * Math.cos(el), Math.sin(el), Math.cos(yaw) * Math.cos(el)], dist));
+  const w = norm3(sub3(at, eye));
+  const u = norm3(cross3(w, [0, 1, 0]));
+  const v = cross3(u, w);
+  return { eye, w, u, v };
+}
+
+function turned(d, spin) {
+  const x = norm3(cross3(d, [0, 0, 1]));
+  const z = cross3(x, d);
+  const c = Math.cos(spin), s = Math.sin(spin);
+  // column-major 3x3 for WebGL
+  const c0 = add3(mul3(x, c), mul3(z, s));
+  const c1 = d;
+  const c2 = sub3(mul3(z, c), mul3(x, s));
+  return new Float32Array([c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]]);
+}
+
+function crystalPose(t) {
+  if (t > T_HIT && t <= 6) {
+    const x = ease(0.5, 1.5, t);
+    const d = norm3(add3(mul3(AXIS, 1 - x), [0, x, 0]));
+    const R = turned(d, 0.9 * T_HIT);
+    const drop = 0.20 * (1 - Math.exp(-(t - T_HIT) / 0.035));
+    const center = sub3(add3(TIP, mul3(d, LENGTH / 2)), mul3(d, drop));
+    return { R, center };
+  }
+  const tt = t > 6 ? t - T_END : t;
+  const t0 = T_DROP - T_END;
+  const s = tt < t0
+    ? DROP_HEIGHT + 0.018 * Math.sin((tt - t0) * 2.6) * ease(0, 0.5, t0 - tt)
+    : DROP_HEIGHT * (1 - Math.pow((tt - t0) / (T_HIT - t0), 2));
+  return { R: turned(AXIS, 0.9 * tt), center: add3(TIP, mul3(AXIS, LENGTH / 2 + s)) };
+}
+
+// ------------------------------------------------------------------ shaders
+const NOISE = `
+float h2(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+float vn(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h2(i), h2(i + vec2(1.0, 0.0)), f.x),
+             mix(h2(i + vec2(0.0, 1.0)), h2(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+`;
+
+const QUAD_VS = `#version 300 es
+precision highp float;
+out vec2 uv;
+void main() {
+  vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)) * 2.0;
+  uv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+function worldFS(cfg) {
+  return `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform vec3 EYE, CW_, CU, CV, CC;
+uniform float ASP, TF, SHY, A, LP, RING, RA, LOW, WARM, GLOW, HALF_H;
+uniform vec4 CRACKS[6]; // x, z, age, seed (interactive ice/snow cracks + ripple!)
+out vec4 o;
+${NOISE}
+const float CABIN = -0.075;
+const mat2 M2 = mat2(0.8, 0.6, -0.6, 0.8);
+
+vec3 aurora(vec3 d) {
+  vec3 s = vec3(0.0);
+  float az = atan(d.x, -d.z), y = d.y;
+  vec2 q = vec2(cos(LP), sin(LP));
+  for (int i = 0; i < 3; i++) {
+    float n = float(i), a = az * (1.0 + 0.25 * n) + n * 1.7;
+    float b = 0.125 + 0.045 * n + (0.034 + 0.01 * n) * sin(a * 5.2 + q.x * 0.55 + n * 2.0)
+            + 0.016 * sin(a * 12.5 - q.y * 0.8 + n) + (0.10 - 0.12 * n) * az;
+    float bend = a + 0.045 * sin(a * 17.0 + y * 9.0 + q.y * 0.7) + 0.10 * (y - b) * sin(n * 2.0 + 1.0);
+    float ray = 0.24 + 0.55 * pow(max(vn(vec2(bend * 34.0 + q.x * 0.8, n * 7.0 + q.y * 0.8)), 1e-5), 1.5)
+              + 0.70 * pow(max(vn(vec2(bend * 88.0 + q.y * 1.2, n * 5.0 + q.x * 0.9)), 1e-5), 2.3);
+    float big = 0.25 + 1.1 * vn(vec2(a * 4.0 + q.x * 0.5, n * 9.0 + q.y * 0.5));
+    float u = y - b, h = (0.058 + 0.030 * n) * (0.6 + 0.8 * vn(vec2(bend * 20.0, n + q.x * 0.5)));
+    float e = smoothstep(-0.012, 0.012, u) * exp(-max(u, 0.0) / h);
+    vec3 c = mix(vec3(0.10, 1.0, 0.72),
+                 mix(vec3(0.10, 0.55, 1.0), vec3(0.62, 0.22, 1.0), smoothstep(0.06, 0.16, u)),
+                 smoothstep(0.015, 0.075, u));
+    c += vec3(0.55, 0.10, 0.40) * exp(-pow((u - 0.002) / 0.010, 2.0)) * 0.35;
+    s += c * ray * big * e * (1.0 - 0.27 * n);
+  }
+  return s;
+}
+
+float ridge(vec2 p, int oc) {
+  float a = 0.5, s = 0.0, w = 1.0;
+  for (int i = 0; i < 5; i++) {
+    if (i >= oc) break;
+    float n = 1.0 - abs(2.0 * vn(p) - 1.0);
+    n *= n;
+    s += a * n * w;
+    w = clamp(n * 1.6, 0.0, 1.0);
+    a *= 0.5;
+    p = M2 * p * 2.07 + 3.1;
+  }
+  return s;
+}
+float hgt(vec2 p, int oc) {
+  float R = length(p);
+  return 21.0 * pow(max(ridge(p * 0.021 + vec2(5.3, 1.7), oc), 1e-5), 1.7)
+       * smoothstep(56.0, 112.0, R) * (1.0 - 0.35 * smoothstep(150.0, 210.0, R));
+}
+
+vec3 night(vec3 d, float st) {
+  float az = atan(d.x, -d.z);
+  vec3 c = mix(vec3(0.0026, 0.0075, 0.021), vec3(0.0008, 0.0018, 0.0075), smoothstep(0.0, 0.45, d.y)) * LOW;
+  vec3 au = aurora(d);
+  c += au * sqrt(max(au, vec3(0.0))) * A * 0.26;
+  float mw = (d.y - 0.20) * 0.8 - az * 0.62 + 0.05 * sin(az * 9.0);
+  float band = exp(-mw * mw / 0.012) * (0.35 + 0.9 * vn(vec2(az * 22.0, d.y * 22.0)));
+  c += vec3(0.030, 0.036, 0.070) * band * 0.42 * LOW * st;
+  for (int k = 0; k < 2; k++) {
+    float sc = k == 0 ? 54.0 : 112.0;
+    vec2 g = vec2(az, d.y) * sc, i = floor(g), f = fract(g) - 0.5;
+    float r = h2(i + float(k) * 31.0);
+    vec2 of = vec2(h2(i + 3.0), h2(i + 7.0)) * 0.6 - 0.3;
+    float px = sc * 0.0008;
+    c += step((k == 0 ? 0.962 : 0.915) - 0.1 * band, r)
+       * exp(-dot(f - of, f - of) / (px * px * (k == 0 ? 2.2 : 1.2)))
+       * mix(vec3(0.55, 0.75, 1.15), vec3(1.1, 0.86, 0.66), step(0.8, h2(i + 11.0)))
+       * (k == 0 ? 0.65 : 0.26) * st * LOW * smoothstep(0.04, 0.14, d.y);
+  }
+  return c + vec3(0.0022, 0.0095, 0.019) * exp(-max(d.y, 0.0) * 15.0) * (LOW + 1.2 * A);
+}
+
+float away(float az) { return smoothstep(0.10, 0.34, abs(az - CABIN)); }
+float coast(float az) {
+  return 46.0 + away(az) * (13.0 * (vn(vec2(az * 3.4 + 1.7, 1.3)) - 0.5) + 3.0 * (vn(vec2(az * 12.0, 4.0)) - 0.5));
+}
+
+vec3 land(vec3 ro, vec3 d, float st, int oc) {
+  vec3 c = night(d, st);
+  float az = atan(d.x, -d.z), sh = -ro.y / coast(az);
+  if (d.y < 0.20) {
+    float t = 54.0, dt = st > 0.5 ? 2.1 : 4.0, pt = t;
+    bool hit = false;
+    for (int i = 0; i < ${cfg.mtnSteps}; i++) {
+      vec3 p = ro + d * t;
+      if (p.y < hgt(p.xz, oc)) { hit = true; break; }
+      pt = t; t += dt; dt *= st > 0.5 ? 1.022 : 1.045;
+      if (p.y > 26.0) break;
+    }
+    if (hit) {
+      for (int i = 0; i < 4; i++) {
+        float m = (pt + t) * 0.5;
+        if ((ro + d * m).y < hgt((ro + d * m).xz, oc)) t = m; else pt = m;
+      }
+      vec3 p = ro + d * t;
+      float e = 0.28;
+      vec3 n = normalize(vec3(hgt(p.xz - vec2(e, 0.0), oc) - hgt(p.xz + vec2(e, 0.0), oc), 2.0 * e,
+                              hgt(p.xz - vec2(0.0, e), oc) - hgt(p.xz + vec2(0.0, e), oc)));
+      float snow = smoothstep(0.50, 0.72, n.y + 0.22 * vn(p.xz * 0.9) - 0.10 + 0.012 * p.y);
+      float mo = max(dot(n, normalize(vec3(-0.72, 0.42, 0.45))), 0.0);
+      vec3 al = mix(vec3(0.020, 0.026, 0.045), vec3(0.34, 0.44, 0.66), snow);
+      vec3 li = vec3(0.075, 0.125, 0.235) * mo * mo * 0.85 + vec3(0.0025, 0.0055, 0.014)
+              + A * 0.42 * (vec3(0.020, 0.115, 0.090) * max(n.y, 0.0) + vec3(0.050, 0.020, 0.095) * max(n.x, 0.0));
+      float mLow = max(LOW, 0.58);
+      float fog = clamp(1.0 - exp(-max(t - 60.0, 0.0) / 150.0) * 0.96 + 0.35 * exp(-p.y * 0.55), 0.0, 1.0);
+      c = mix(al * li * mLow, vec3(0.0022, 0.0080, 0.0165) * (mLow + 0.9 * A), fog * 0.66);
+    }
+  }
+  float bank = sh + 0.0045 + 0.0030 * vn(vec2(az * 24.0, 3.0)) * (0.3 + 0.7 * away(az));
+  if (d.y < bank) c = vec3(0.016, 0.032, 0.062) * (LOW + 0.9 * A) * (0.45 + 0.65 * vn(vec2(az * 60.0, d.y * 900.0)));
+  for (int k = 0; k < 2; k++) {
+    float fr = k == 0 ? 110.0 : 68.0;
+    float hh = (k == 0 ? 0.022 : 0.038) * (0.40 + 0.95 * vn(vec2(az * (9.0 + 3.0 * float(k)), float(k) * 5.0)));
+    if (k == 1) hh *= smoothstep(0.05, 0.11, abs(az - CABIN));
+    vec3 tc = mix(vec3(0.0030, 0.0085, 0.0165), vec3(0.0008, 0.0022, 0.0055), float(k)) * (LOW + 0.8 * A);
+    float x = az * fr, i0 = floor(x);
+    for (int q = -1; q < 2; q++) {
+      float id = i0 + float(q), r = h2(vec2(id, float(k) * 7.0 + 2.0));
+      if (vn(vec2(id / fr * (13.0 + 4.0 * float(k)), float(k) * 9.0 + 2.0)) < (k == 0 ? 0.38 : 0.50)) continue;
+      float H = hh * (0.42 + 0.95 * r), cx = (id + 0.5 + 0.5 * (h2(vec2(id, 9.0 + float(k))) - 0.5)) / fr;
+      float y = (d.y - sh - 0.002 - 0.0012 * float(1 - k)) / H, dx = abs(az - cx) / H;
+      if (y < 0.0 || y > 1.0 || H < 0.006) continue;
+      float sw = fract(y * 6.5 + r), w = (1.0 - y) * 0.30 * (0.55 + 0.60 * (1.0 - sw)) + 0.012;
+      float a = smoothstep(w, w - 0.055, dx);
+      vec3 b = tc + vec3(0.030, 0.060, 0.105) * (LOW * 0.35 + 0.65 * A) * smoothstep(0.55, 0.0, sw) * 0.55;
+      c = mix(c, b, a);
+    }
+  }
+  vec2 q = vec2(az - CABIN, d.y - sh - 0.0035) / 0.0125;
+  float aw = 0.10;
+  float wall = smoothstep(aw, -aw, max(abs(q.x) - 1.0, max(q.y - 0.95, -q.y)));
+  float rf = 1.85 - abs(q.x) * 0.80;
+  float roof = smoothstep(aw, -aw, max(abs(q.x) - 1.28, max(q.y - rf, 0.72 - q.y)));
+  float sn = smoothstep(0.42, 0.12, rf - q.y);
+  c = mix(c, vec3(0.0050, 0.0046, 0.0060) * LOW, wall);
+  c = mix(c, mix(vec3(0.004, 0.006, 0.012), vec3(0.050, 0.085, 0.130) * (0.4 + 0.6 * A), sn) * LOW, roof);
+  vec2 w = abs(q - vec2(0.28, 0.45));
+  float win = smoothstep(aw, -aw, max(w.x - 0.27, w.y - 0.24));
+  c += WARM * (vec3(1.75, 0.80, 0.26) * win * 0.95 + vec3(1.4, 0.55, 0.15) * 0.060 * exp(-dot(q - vec2(0.28, 0.3), q - vec2(0.28, 0.3)) / 3.2));
+  return c;
+}
+
+float vor(vec2 p) {
+  vec2 n = floor(p), f = fract(p), mg = vec2(0.0), mr = vec2(0.0);
+  float md = 9.0;
+  for (int j = -1; j < 2; j++) for (int i = -1; i < 2; i++) {
+    vec2 g = vec2(float(i), float(j)), v = g + vec2(h2(n + g), h2(n + g + 17.0)) - f;
+    float d = dot(v, v);
+    if (d < md) { md = d; mr = v; mg = g; }
+  }
+  md = 9.0;
+  for (int j = -1; j < 2; j++) for (int i = -1; i < 2; i++) {
+    vec2 g = mg + vec2(float(i), float(j)), v = g + vec2(h2(n + g), h2(n + g + 17.0)) - f;
+    float dd = dot(mr - v, mr - v);
+    if (dd > 1e-5) md = min(md, dot(0.5 * (mr + v), normalize(v - mr)));
+  }
+  return md;
+}
+
+void main() {
+  vec2 p = uv * 2.0 - 1.0;
+  vec3 d = normalize(CW_ + CU * p.x * ASP * TF + CV * (p.y - SHY) * TF);
+  if (d.y > -EYE.y / coast(atan(d.x, -d.z)) + 0.0045) {
+    o = vec4(land(EYE, d, 1.0, 5), 1.0);
+    return;
+  }
+  float t = (EYE.y + 0.02) / max(-d.y, 1e-4);
+  vec2 g = (EYE + d * t).xz;
+  float R = length(g), far = exp(-t * 0.05), nr = exp(-t * 0.13);
+  // Hyper-realistic shattered frozen-lake cracks (asymmetric zig-zag fractures + spiderweb rings + beveled glass lip!)
+  vec2 cRip = vec2(0.0);
+  float cCrack = 0.0, cLip = 0.0, cHaze = 0.0, cWet = 0.0;
+  for (int i = 0; i < 6; i++) {
+    vec4 ck = CRACKS[i];
+    if (ck.z <= 0.0 || ck.z > 8.5) continue;
+    vec2 dv = g - ck.xy;
+    float r = length(dv);
+    float fade = 1.0 - smoothstep(4.2, 8.5, ck.z);
+    float reach = 1.75 * (1.0 - exp(-ck.z * 8.5)) * (0.78 + 0.42 * ck.w);
+    if (r < reach + 3.0) {
+      float ang = atan(dv.y, dv.x);
+      // subtle liquid ripple ring bending reflection around impact point
+      float rf = r - ck.z * 2.0;
+      float rEnv = exp(-rf * rf / (0.11 + 0.07 * ck.z)) * exp(-ck.z * 0.68);
+      cRip += (dv / max(r, 0.02)) * sin(rf * 17.0) * rEnv * 0.16;
+      cWet += exp(-r * r / max(0.04, reach * reach * 0.24)) * fade * 0.55;
+
+      // Sharp ridged zig-zag kink noise (real brittle ice bends in angular kinks, not smooth sine waves)
+      float kink1 = 1.0 - abs(vn(vec2(r * 6.5 + ck.w * 23.0, ang * 1.5)) * 2.0 - 1.0);
+      float kink2 = vn(vec2(r * 22.0 + ck.w * 11.0, ang * 3.0)) - 0.5;
+      float distort = (kink1 - 0.5) * 0.65 + kink2 * 0.30;
+
+      float maskR = smoothstep(reach, reach * 0.25, r);
+      float minD = 9.0;
+      // 7 uneven asymmetric radial fractures
+      for (int k = 0; k < 7; k++) {
+        float fk = float(k);
+        float a0 = (fk * 0.8975979) + (h2(vec2(fk, ck.w * 57.0)) - 0.5) * 0.48 + ck.w * 6.2831853;
+        float kReach = reach * (0.58 + 0.55 * h2(vec2(fk + 9.0, ck.w * 31.0)));
+        if (r > kReach) continue;
+        float da = mod(ang - a0 + 3.14159265, 6.2831853) - 3.14159265;
+        float rayLen = abs(da + distort * 0.24 / max(r + 0.22, 0.22)) * r;
+        float segFade = smoothstep(kReach, kReach * 0.45, r);
+        minD = min(minD, rayLen / max(segFade, 0.08));
+      }
+      // 2 partial jagged spiderweb stress-ring arcs linking nearby cracks
+      float rJ = r + distort * 0.14;
+      float arc1 = abs(rJ - reach * 0.28);
+      float arc2 = abs(rJ - reach * 0.58);
+      float arcGate1 = smoothstep(0.18, 0.45, vn(vec2(ang * 3.2 + ck.w * 7.0, 1.5)));
+      float arcGate2 = smoothstep(0.26, 0.55, vn(vec2(ang * 4.5 + ck.w * 13.0, 3.7)));
+      if (arcGate1 > 0.1 && r < reach * 0.46) minD = min(minD, arc1 / arcGate1);
+      if (arcGate2 > 0.1 && r < reach * 0.78) minD = min(minD, arc2 / arcGate2);
+
+      // crisp central shatter core + trapped white air-bubble frost haze
+      float coreHaze = exp(-r * r / 0.042) * smoothstep(0.25, 0.85, vn(g * 26.0 + ck.w * 9.0));
+      cHaze = max(cHaze, (exp(-minD / 0.055) * 0.55 + coreHaze * 0.75) * maskR * fade);
+
+      // dark obsidian fracture trench + razor-sharp beveled white-cyan glass lip
+      float wT = 0.0055 + 0.009 * (1.0 - smoothstep(0.0, reach, r));
+      float trench = smoothstep(wT, wT * 0.15, minD) * maskR;
+      float bevel = exp(-pow((minD - wT * 1.45) / (wT * 1.4), 2.0)) * maskR;
+      float spark = (0.78 + 0.90 * exp(-ck.z * 2.2));
+      cCrack = max(cCrack, trench * fade);
+      cLip = max(cLip, bevel * fade * spark);
+    }
+  }
+  vec2 n = (vec2(vn(g * 1.3), vn(g * 1.3 + 9.0)) - 0.5) * 0.040 + (vec2(vn(g * 6.0), vn(g * 6.0 + 9.0)) - 0.5) * 0.026 * far + cRip;
+  vec3 r = normalize(vec3(d.x + n.x * 0.6, -d.y + abs(n.y) * 0.35, d.z + n.y * 1.2));
+  float F = 0.06 + 0.80 * pow(max(1.0 - abs(d.y), 1e-5), 4.0);
+  vec3 c = t > 62.0 ? vec3(0.016, 0.032, 0.062) * (LOW + 0.9 * A) * 0.6
+                    : land(vec3(g.x, 0.0, g.y), r, 0.25, 3) * F * (0.80 + 0.40 * vn(g * 0.8));
+
+  vec3 lit = vec3(0.030, 0.095, 0.19) * (0.10 + 0.9 * exp(-R * R * 0.30))
+           + vec3(0.012, 0.070, 0.072) * A
+           + vec3(0.05, 0.17, 0.34) * RA * exp(-pow((R - RING) / 0.9, 2.0));
+  float px = t * TF / max(HALF_H, 1.0) / max(-d.y, 0.10);
+  vec2 dp = d.xz / max(-d.y, 0.05);
+  vec2 wv = vec2(vn(g * 7.0), vn(g * 7.0 + 4.0)) * 0.045;
+  float v1 = vor(g * 0.55 + wv);
+  float w1 = 0.004 + px * 0.45;
+  float cr = exp(-pow(v1 / w1, 2.0)) * (0.004 / w1 * 0.6 + 0.4) * (0.45 + 0.8 * vn(g * 5.0))
+           + 0.10 * exp(-v1 / 0.035) * vn(g * 16.0);
+  ${cfg.vor2 ? `
+  float v2 = vor((g + dp * 0.10) * 1.5 + wv * 1.5 + 7.0);
+  float w2 = 0.0045 + px * 1.1;
+  cr += 0.40 * smoothstep(0.30, 0.62, vn(g * 0.9 + 3.0)) * exp(-pow(v2 / w2, 2.0)) * (0.0045 / w2 * 0.7 + 0.3);
+  ` : ""}
+  // tiny frozen trapped air bubbles beneath the obsidian ice (matches cover.jpg!)
+  float bb = 0.0;
+  {
+    vec2 bq = (g + dp * 0.03) * 7.5, bi = floor(bq), bf = fract(bq) - 0.5;
+    if (h2(bi + 40.0) > 0.72 && vn(bi * 0.13 + 2.0) > 0.58) {
+      vec2 bof = vec2(h2(bi + 1.0), h2(bi + 2.0)) * 0.5 - 0.25;
+      float br = 0.05 + 0.14 * h2(bi + 6.0) * h2(bi + 6.0);
+      bb = smoothstep(br + 0.03, br - 0.02, length(bf - bof)) * 0.28;
+    }
+  }
+  c += lit * (cr * mix(0.36, 0.56, A) + bb * 0.42) * nr;
+
+  float rg = RING > 0.0
+    ? exp(-pow((R - RING + 0.10 * (vn(g * 3.0) - 0.5) * min(RING, 2.0)) / (0.015 + 0.014 * RING), 2.0))
+      * (0.28 + 1.4 * vn(g * 7.0 + 3.0) * vn(g * 2.3)) * smoothstep(1.2, 4.2, t)
+      + 0.048 * exp(-max(RING - R, 0.0) / (0.5 + 0.12 * RING)) * step(R, RING)
+    : 0.0;
+  c += rg * RA * vec3(0.05, 0.22, 0.45) * (0.55 + 0.9 * vn(g * 9.0) * far + 0.25 * (1.0 - far));
+  c += vec3(0.05, 0.16, 0.34) * exp(-R * R * 0.9) * 0.10 * RA;
+  float hh = max(CC.y, 0.0) + 0.22;
+  vec2 cg = g - CC.xz;
+  c += GLOW * (lit * cr * 0.8 + vec3(1.0, 0.45, 0.18) * (0.03 + cr * 0.03)) * hh * hh / (dot(cg, cg) * 1.4 + hh * hh) / (0.6 + hh);
+  // Apply realistic shattered ice trench, bright beveled white-cyan glass lip & frost haze!
+  c = mix(c, vec3(0.001, 0.004, 0.014), clamp(cCrack * 0.92, 0.0, 0.92));
+  c += vec3(0.76, 0.96, 1.32) * cLip * 1.15 + vec3(0.42, 0.78, 1.12) * cHaze * 0.34 + vec3(0.16, 0.48, 0.88) * cWet * 0.20;
+  o = vec4(max(c, vec3(0.0)), 1.0);
+}`;
+}
+
+function gemFS(cfg) {
+  return `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform vec3 EYE, CW_, CU, CV, CC;
+uniform mat3 CR;
+uniform float ASP, TF, SHY, HI, SOL, OPN;
+out vec4 o;
+${NOISE}
+const float PI = 3.14159265;
+vec3 env(vec3 d) {
+  float a = atan(d.x, d.z);
+  vec3 c = mix(vec3(0.004, 0.010, 0.030), vec3(0.018, 0.045, 0.11), smoothstep(-0.5, 0.9, d.y));
+  c += vec3(0.10, 0.95, 0.80) * 0.58 * exp(-pow((a + 1.15 + 0.35 * d.y) / 0.22, 2.0)) * smoothstep(-0.35, 0.5, d.y);
+  c += vec3(0.55, 0.28, 1.1) * 0.62 * exp(-pow((a - 1.75 - 0.3 * d.y) / 0.26, 2.0)) * smoothstep(-0.6, 0.3, d.y);
+  c += vec3(0.25, 0.60, 1.15) * 0.52 * exp(-pow((abs(a) - 2.75) / 0.18, 2.0));
+  c += vec3(0.80, 0.95, 1.2) * 3.0 * smoothstep(0.955, 0.985, dot(d, normalize(vec3(-0.45, 0.80, 0.42))));
+  return c;
+}
+vec3 bud(vec3 p) {
+  float f = atan(p.z, p.x), r = length(p.xz);
+  vec3 s = vec3(0.0);
+  for (int k = 0; k < 3; k++) {
+    float h = (p.y + 0.29) / (k == 0 ? 0.40 : k == 1 ? 0.44 : 0.47);
+    if (h <= 0.0 || h >= 1.0) continue;
+    float R = 0.100 * (k == 0 ? 1.0 : k == 1 ? 0.70 : 0.40) * pow(max(sin(PI * pow(max(h, 1e-5), 0.62)), 1e-5), 0.8);
+    float g = abs(fract((f + float(k) * 0.52) / (2.0 * PI) * 6.0) - 0.5) * 2.0;
+    float d = (r - R * (1.0 - 0.10 * g * g)) / 0.0095;
+    float vein = exp(-pow(g / 0.08, 2.0)) * 0.55 + exp(-pow((g - 0.98) / 0.06, 2.0)) * 1.5;
+    s += mix(vec3(1.5, 0.46, 0.16), vec3(1.5, 0.86, 0.62), h) * exp(-d * d) * (0.045 + vein) * (k == 0 ? 0.65 : 1.0);
+  }
+  vec3 q = p - vec3(0.0, -0.13, 0.0);
+  s += vec3(1.6, 0.78, 0.30) * 1.05 * exp(-dot(q * vec3(1.0, 0.45, 1.0), q * vec3(1.0, 0.45, 1.0)) / 0.0014);
+  return s;
+}
+// analytical 6-sided double-pyramid crystal (ultra-fast on phones!)
+bool hitGem(vec3 ro, vec3 rd, out float t0, out float t1, out vec3 n0, out vec3 n1) {
+  float a = -1e9, b = 1e9;
+  n0 = vec3(0.0, 1.0, 0.0); n1 = vec3(0.0, -1.0, 0.0);
+  for (int i = 0; i < 18; i++) {
+    int ring = i / 6, k = i - ring * 6;
+    float ny = ring == 0 ? 0.0 : ring == 1 ? 0.46 : -0.52;
+    float d = ring == 0 ? 0.205 : ring == 1 ? 0.28 : 0.317;
+    float f = float(k) * 1.04719755 + 0.35;
+    float cy = sqrt(1.0 - ny * ny);
+    vec3 pn = vec3(cy * cos(f), ny, cy * sin(f));
+    float s = dot(pn, rd), e = d - dot(pn, ro);
+    if (abs(s) < 1e-6) { if (e < 0.0) return false; continue; }
+    float t = e / s;
+    if (s < 0.0) { if (t > a) { a = t; n0 = pn; } }
+    else         { if (t < b) { b = t; n1 = pn; } }
+  }
+  t0 = a; t1 = b;
+  return a < b && b > 0.0;
+}
+float fres(float c, float n) {
+  float r = (n - 1.0) / (n + 1.0); r *= r;
+  return r + (1.0 - r) * pow(max(1.0 - clamp(c, 0.0, 1.0), 1e-5), 5.0);
+}
+vec3 insideGem(vec3 p, vec3 d, float ior) {
+  vec3 col = vec3(0.0), T = vec3(1.0);
+  vec3 q = p, rd2 = d;
+  for (int bn = 0; bn < ${cfg.gemBounces}; bn++) {
+    float e0, e1; vec3 en0, en1;
+    hitGem(q, rd2, e0, e1, en0, en1);
+    float seg = max(e1, 0.0);
+    int steps = bn < 2 ? ${cfg.gemSteps} : ${Math.max(6, Math.floor(cfg.gemSteps * 0.45))};
+    float st = seg / float(steps);
+    for (int i = 0; i < 28; i++) {
+      if (i >= steps) break;
+      col += T * bud(q + rd2 * (float(i) + 0.5) * st) * st * 11.0 * HI;
+    }
+    // thin iridescent internal crack (exact ice_flower.py effect!)
+    vec3 fn = normalize(vec3(0.62, 0.42, -0.55));
+    float s = dot(fn, rd2);
+    if (abs(s) > 1e-4) {
+      float u = (0.075 - dot(fn, q)) / s;
+      if (u > 0.0 && u < seg) {
+        vec3 qc = q + rd2 * u;
+        float m = smoothstep(0.50, 0.72, vn(qc.xy * 13.0 + qc.z * 7.0) * 0.6 + vn(qc.yz * 34.0) * 0.4);
+        col += T * m * (0.5 + 0.5 * cos(6.2831853 * (abs(s) * 1.4 + vec3(0.0, 0.33, 0.62) + qc.y * 2.0))) * vec3(0.5, 0.9, 1.2) * 0.085;
+      }
+    }
+    q += rd2 * seg;
+    T *= exp(-seg * vec3(1.5, 0.42, 0.16));
+    // crisp glowing internal facet edge
+    float edgeIn = pow(max(1.0 - abs(dot(en1, rd2)), 1e-5), 4.0);
+    col += T * vec3(0.32, 0.70, 1.15) * edgeIn * 0.12;
+    vec3 rOut = refract(rd2, -en1, ior);
+    if (dot(rOut, rOut) > 0.01) {
+      float fr = fres(dot(rOut, en1), ior);
+      col += T * (1.0 - fr) * (env(CR * rOut) + vec3(0.18, 0.45, 0.90) * 0.14);
+      T *= fr * 0.96;
+    }
+    rd2 = reflect(rd2, -en1);
+    q -= en1 * 1e-4;
+    if (max(T.r, max(T.g, T.b)) < 0.02) break;
+  }
+  return col;
+}
+vec4 shade(vec3 ro, vec3 rd) {
+  vec3 a = transpose(CR) * (ro - CC), d = transpose(CR) * rd;
+  float b = dot(a, d);
+  if (b * b - dot(a, a) + 0.56 < 0.0) return vec4(0.0);
+  float t0, t1; vec3 n0, n1;
+  if (!hitGem(a, d, t0, t1, n0, n1) || t0 <= 0.0) return vec4(0.0);
+  vec3 p = a + d * t0;
+  if ((CR * p + CC).y <= -0.021) return vec4(0.0);
+  float k = smoothstep(0.06, -0.06, p.y - SOL);
+  if (k <= 0.002) return vec4(0.0);
+  vec3 nn = normalize(n0 + 0.018 * (vec3(vn(p.xy * 26.0), vn(p.yz * 26.0 + 7.0), vn(p.zx * 26.0 + 13.0)) - 0.5));
+  float F = fres(-dot(d, nn), 1.31);
+  vec3 refl = env(CR * reflect(d, nn)) * 2.2;
+  vec3 q = p - n0 * 1e-4;
+  ${cfg.gemDisp ? `
+  vec3 gC = insideGem(q, refract(d, nn, 1.0 / 1.33), 1.33);
+  vec3 col = vec3(insideGem(q, refract(d, nn, 1.0 / 1.30), 1.30).r, gC.g, insideGem(q, refract(d, nn, 1.0 / 1.37), 1.37).b);
+  ` : `
+  vec3 col = insideGem(q, refract(d, nn, 1.0 / 1.33), 1.33);
+  `}
+  float edge = pow(max(1.0 - abs(dot(n0, d)), 1e-5), 3.0);
+  float frostRim = smoothstep(0.45, 0.85, vn(p.xy * 95.0) * 0.5 + vn(p.yz * 190.0) * 0.5 + 0.35 * edge);
+  vec3 disp = vec3(0.42, 0.80, 1.22) * edge * 0.85 + vec3(0.36, 0.68, 1.05) * frostRim * 0.14;
+  vec3 c = (col * (1.0 - F) + refl * F + disp) * k;
+  c += vec3(0.4, 0.9, 1.25) * 0.68 * exp(-pow((p.y - SOL) / 0.036, 2.0));
+  return vec4(c * 0.52, k * 0.95);
+}
+void main() {
+  vec2 p = uv * 2.0 - 1.0;
+  vec3 d = normalize(CW_ + CU * p.x * ASP * TF + CV * (p.y - SHY) * TF);
+  vec4 h = shade(EYE, d);
+  if (h.a <= 0.0 && d.y < 0.0) {
+    vec3 g = EYE + d * ((EYE.y + 0.02) / -d.y);
+    vec3 r = normalize(vec3(d.x, -d.y, d.z));
+    h = shade(g + vec3(0.0, 1e-4, 0.0), r) * vec4(vec3(0.32), 0.32);
+  }
+  o = min(h, vec4(2.2));
+}`;
+}
+
+const ICE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec2 aSt;
+layout(location = 3) in float aPart;
+layout(location = 4) in float aFlag;
+layout(location = 5) in float aTone;
+uniform vec3 EYE, CW_, CU, CV, HP;
+uniform float ASP, TF, SHY, T, GROW, BA, PH, HI, MIR;
+uniform float P_YAW[28];
+uniform float P_BORN[28];
+uniform float P_FREE[28];
+uniform float P_RING[28];
+uniform float P_ANG[28];
+out vec3 P, N, Q;
+out vec2 su;
+flat out vec4 inf;
+flat out float pt;
+vec3 rotYAxis(vec3 p, float yaw, float a) {
+  vec3 o = vec3(0.0, 0.03, 0.0);
+  vec3 q = p - o;
+  vec3 k = vec3(-sin(yaw), 0.0, cos(yaw));
+  float c = cos(a), s = sin(a);
+  return q * c + cross(k, q) * s + k * dot(k, q) * (1.0 - c) + o;
+}
+void main() {
+  int p = int(aPart + 0.5);
+  float hot = step(0.5, mod(aFlag, 2.0));
+  vec3 q = aPos, n = aNrm;
+  if (hot < 0.5) {
+    float a = P_ANG[p];
+    q = rotYAxis(q, P_YAW[p], a);
+    n = rotYAxis(n, P_YAW[p], a);
+  }
+  float r = length(q - HP);
+  float sh = BA * exp(-pow((r - PH * 1.55) / 0.14, 2.0));
+  Q = q;
+  q += normalize(q - HP + 1e-4) * sh * 0.030;
+  P = q; N = n; su = aSt; pt = aPart;
+  inf = vec4(GROW - P_BORN[p], T - 9.85 - P_FREE[p], hot, HI);
+  if (MIR > 0.0) q.y = -0.04 - q.y;
+  vec3 d = q - EYE;
+  float z = dot(d, CW_);
+  gl_Position = z < 0.4 ? vec4(9.0, 9.0, 9.0, 1.0)
+                        : vec4(dot(d, CU) / (ASP * TF), dot(d, CV) / TF + SHY * z, 0.0, z);
+}`;
+
+const ICE_FS = `#version 300 es
+precision highp float;
+in vec3 P, N, Q;
+in vec2 su;
+flat in vec4 inf;
+flat in float pt;
+out vec4 o;
+uniform vec3 EYE, HP;
+uniform float T, MIR, A, LOW, BA, PH;
+${NOISE}
+const vec3 KEY = normalize(vec3(-0.55, 0.75, 0.50));
+vec3 env(vec3 r) {
+  vec3 c = mix(vec3(0.004, 0.010, 0.028), vec3(0.022, 0.055, 0.125), smoothstep(-0.2, 0.9, r.y));
+  c += vec3(0.9, 1.25, 1.6) * smoothstep(0.90, 0.985, dot(r, KEY));
+  c += A * (vec3(0.05, 0.75, 0.52) * exp(-pow((r.y - 0.42 + 0.18 * sin(r.x * 5.0)) / 0.16, 2.0))
+          + vec3(0.42, 0.16, 0.75) * exp(-pow((r.y - 0.75) / 0.16, 2.0))) * 0.75 * smoothstep(0.5, -0.6, r.z);
+  return c;
+}
+void main() {
+  if (P.y < -0.02) discard;
+  vec3 eye = EYE; if (MIR > 0.0) eye.y = -0.04 - eye.y;
+  vec3 V = normalize(eye - P);
+  bool hot = inf.z > 0.5;
+  float s = su.x, u = abs(su.y), near = min(u, min(abs(u - 0.55), 0.5));
+  float left = hot ? inf.x - s : inf.x - (0.72 * s + 0.55 * near);
+  if (left < 0.0) discard;
+  float age = inf.y - (1.0 - s) * 0.6 - 0.10 * sin(s * 17.0 + pt * 2.1) * cos(su.y * 5.0 + pt);
+  float n1 = vn(vec2(s * 26.0, su.y * 9.0) + pt * 7.0);
+  float n2 = vn(vec2(s * 70.0, su.y * 26.0) + pt * 3.0);
+  float n3 = vn(vec2(s * 185.0, su.y * 68.0) + pt * 5.0);
+  float keep = 1.0 - smoothstep(-0.02, 0.26, age + 0.22 * (n2 - 0.5));
+  if (keep <= 0.0) discard;
+  vec3 Nn = normalize(N + 0.095 * (vec3(n1, n2, n3) - 0.5));
+  if (dot(Nn, V) < 0.0) Nn = -Nn;
+  float cs = clamp(dot(Nn, V), 0.0, 1.0), Fr = 0.03 + 0.97 * pow(max(1.0 - cs, 1e-5), 5.0);
+  vec3 R = reflect(-V, Nn), c; float a;
+  float r = length(Q - HP);
+  float sp = pow(max(dot(R, KEY), 0.0), 140.0) * 5.5 + pow(max(dot(R, normalize(vec3(0.75, 0.35, -0.55))), 0.0), 85.0) * 2.1;
+  if (hot) {
+    c = mix(vec3(1.38, 0.44, 0.14), vec3(1.95, 1.32, 0.76), s) * (0.36 + 0.58 * inf.w) * (0.35 + 0.65 * cs) + Fr * env(R) + sp * 0.45;
+    a = 0.93;
+  } else {
+    float ed = max(1.0 - u, 0.0);
+    // razor-sharp branching ice veins & rime frost structure (matching ice_flower.py!)
+    float y = su.y + 0.075 * (vn(vec2(s * 7.0, pt * 5.0 + floor(su.y * 1.8 + 9.0))) - 0.5) * smoothstep(0.0, 0.3, s);
+    float v = abs(y), wy = max(fwidth(su.y), 1e-4), ws = max(fwidth(s), 1e-4);
+    float mV = min(v, abs(v - 0.55));
+    float sideV = abs(fract((s - 0.20 * abs(v - 0.275)) * 9.0 + pt * 0.37) - 0.5) / 9.0;
+    float hsV = step(0.34, h2(vec2(floor((s - 0.20 * abs(v - 0.275)) * 9.0 + pt * 0.37), floor(y * 3.6) + pt)));
+    float vw = 0.011 * (1.0 - 0.6 * s) + 0.55 * wy, sw = 0.0024 + 0.55 * ws;
+    float veinCore = exp(-pow(mV / vw, 2.0)) * min(1.0, 0.014 / vw + 0.15);
+    float veinTwig = hsV * exp(-pow(sideV / sw, 2.0)) * min(1.0, 0.003 / sw) * smoothstep(0.12, 0.28, s);
+    float fr = clamp(smoothstep(0.54, 1.06, s + 0.30 * u * s + 0.44 * (n1 * 0.55 + n2 * 0.30 + n3 * 0.15 - 0.5)) * 0.94
+               + 0.66 * smoothstep(0.12, 0.0, ed + 0.04 * (n2 - 0.5))
+               + 0.28 * veinCore + 0.16 * veinTwig, 0.0, 1.0);
+    float df = pow(max(dot(Nn, KEY) * 0.55 + 0.45, 0.0), 1.6);
+    float bk = pow(max(-dot(Nn, KEY) * 0.5 + 0.5, 0.0), 2.0);
+    vec3 sky = vec3(0.032, 0.078, 0.165) * (0.55 + 0.45 * Nn.y) * (0.55 + 0.45 * LOW)
+             + A * (vec3(0.015, 0.130, 0.100) * max(Nn.y, 0.0) + vec3(0.060, 0.022, 0.110) * max(-Nn.z, 0.0));
+    vec3 li = vec3(0.38, 0.50, 0.68) * df + sky * 1.55;
+    vec3 heart = (vec3(1.50, 0.56, 0.18) * exp(-r * r / 0.052)
+                + vec3(0.50, 0.26, 0.36) * 0.24 * exp(-r * r / 0.17)
+                + vec3(0.05, 0.22, 0.48) * 0.95 * exp(-r * r / 0.60)) * inf.w;
+    float str = 0.65 + 0.7 * vn(vec2(s * 3.0 + pt, su.y * 36.0));
+    float th = 0.35 + 0.65 * smoothstep(0.0, 0.5, ed);
+    vec3 body = vec3(0.010, 0.082, 0.205) * (0.65 + 1.25 * bk) * th * str + heart * (0.50 + 0.42 * str) * th + vec3(0.02, 0.10, 0.22) * ((1.0 - cs) * (1.0 - cs));
+    vec3 frost = vec3(0.78, 0.91, 1.0) * li * (0.72 + 0.52 * n3) + heart * 0.42;
+    c = mix(body, frost, fr) + Fr * env(R) * (1.0 - 0.75 * fr) * 1.5 + sp * (1.0 - 0.80 * fr) * vec3(0.84, 0.96, 1.15);
+    c += vec3(0.62, 0.92, 1.18) * (0.54 * exp(-ed / 0.015) + 0.24 * exp(-max(1.0 - s, 0.0) / 0.016)) * (0.38 + li.b);
+    // crisp angle-reactive crystalline glitter sparkles (shimmer as you orbit with mouse!)
+    float gl = h2(floor(vec2(s * 165.0, su.y * 64.0)) + pt * 13.0);
+    c += step(0.983, gl) * fr * vec3(0.86, 0.97, 1.18) * 0.85 * pow(max(sin(gl * 900.0 + dot(V, vec3(9.0, 7.0, 11.0)) * 2.2), 0.0), 6.0);
+    float dPulse = PH * 1.55 - r;
+    float go = (dPulse > 0.0 ? exp(-dPulse / 0.30) : exp(-dPulse * dPulse / 0.005)) * BA * (T > 5.0 ? 1.9 : 1.0);
+    if (go > 0.005) {
+      vec3 tint = mix(vec3(1.75, 0.88, 0.36), vec3(0.52, 1.08, 1.50), smoothstep(0.10, 0.62, r));
+      c += tint * go * (2.0 * veinCore + 1.1 * veinTwig + 0.32 * exp(-mV / 0.09));
+    }
+    a = clamp(0.42 + 0.54 * fr + 0.35 * Fr + 0.12 * th, 0.0, 0.97);
+  }
+  float sh = BA * exp(-pow((r - PH * 1.55) / 0.14, 2.0));
+  c *= 1.0 + 1.0 * sh;
+  c += vec3(0.45, 0.95, 1.25) * exp(-left / 0.032) * 0.9 * step(inf.x, 2.2) * (hot ? 0.0 : 1.0);
+  c += vec3(0.5, 0.85, 1.2) * 0.85 * smoothstep(0.05, 0.20, age + 0.22 * (n2 - 0.5)) * keep;
+  float m = MIR > 0.0 ? MIR * exp(-P.y * 0.75) : 1.0;
+  c = clamp(c * 0.65, vec3(0.0), vec3(5.0));
+  a *= keep * m * smoothstep(0.0, 0.035, left);
+  o = vec4(c * a, a);
+}`;
+
+const GRAIN_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a; // pos(3), part(1)
+layout(location = 1) in vec4 b; // st(2), rnd(2)
+layout(location = 2) in vec4 c; // goal(3), rank(1)
+layout(location = 3) in vec4 e; // hot(1), free(1), born(1), 0
+uniform vec3 EYE, CW_, CU, CV, HP, CC;
+uniform mat3 CR;
+uniform float T, GROW, BA, PH, HI, ASP, TF, SHY, MIR, PSCALE, GAIN;
+uniform float P_YAW[28];
+uniform float P_ANG[28];
+out vec3 col;
+const float PI = 3.14159265;
+vec3 rotYAxis(vec3 p, float yaw, float ang) {
+  vec3 o = vec3(0.0, 0.03, 0.0);
+  vec3 q = p - o;
+  vec3 k = vec3(-sin(yaw), 0.0, cos(yaw));
+  float cs = cos(ang), sn = sin(ang);
+  return q * cs + cross(k, q) * sn + k * dot(k, q) * (1.0 - cs) + o;
+}
+void main() {
+  bool hot = e.x > 0.5;
+  int p = int(a.w + 0.5);
+  vec3 q = hot ? a.xyz : rotYAxis(a.xyz, P_YAW[p], P_ANG[p]);
+  vec3 g = CR * c.xyz + CC;
+  vec3 ice = hot ? vec3(1.6, 0.80, 0.34) * 0.09 * (0.5 + 0.5 * HI) : vec3(0.32, 0.76, 1.18) * 0.055;
+  float s = b.x, u = abs(b.y), near = min(u, min(abs(u - 0.55), 0.5));
+  float left = hot ? GROW - e.z - s : GROW - e.z - (0.72 * s + 0.55 * near);
+  float r = length(q - HP);
+  float B = 0.08 + 0.85 * exp(-near * near / 0.002) + 1.8 * (exp(-(1.0 - u) * (1.0 - u) / 0.004) + exp(-(1.0 - s) * (1.0 - s) / 0.003)) + 2.2 * exp(-max(left, 0.0) / 0.035);
+  vec3 C = hot
+    ? vec3(1.6, 0.80, 0.34) * 0.085 * HI
+    : mix(mix(vec3(0.10, 0.30, 1.0), vec3(0.45, 0.86, 1.15), s), vec3(1.5, 0.68, 0.28) * 0.8, exp(-r * r / 0.055)) * B * 0.22;
+  float sh = BA * exp(-pow((r - PH * 1.55) / 0.14, 2.0));
+  q += normalize(q - HP + 1e-4) * sh * 0.030;
+  C *= 1.0 + 1.5 * sh;
+
+  vec3 P = q;
+  float age = T - e.y;
+  if (age > 0.0) {
+    float k = 1.0 - exp(-age / 0.30);
+    vec3 j = vec3(sin(b.z * 91.7), cos(b.w * 77.3), sin((b.z + b.w) * 53.1));
+    P += k * ((q - vec3(0.0, 0.15, 0.0)) * 0.05 + vec3(0.0, 0.03, 0.0) + j * (0.012 + 0.05 * b.z * b.z));
+    float star = 0.05 + 16.0 * pow(max(fract(b.z * 37.17 + b.w * 11.3), 1e-5), 26.0);
+    vec3 loose = hot ? C * star * 1.8 : star * mix(vec3(0.20, 0.48, 1.1), vec3(0.66, 0.94, 1.15), b.w) * 0.09;
+    C = mix(C, loose, k) * (1.0 + 1.4 * exp(-age / 0.08));
+  }
+  C *= left < 0.0 ? 0.0 : smoothstep(0.0, 0.12, max(age, 0.12));
+  if (T < 3.1 && hot) {
+    float k = smoothstep(1.25 + 0.5 * b.w, 2.35 + 0.6 * b.w, T);
+    P = mix(g, P, k);
+    C = mix(ice * 1.25, C, k);
+  }
+  float t1 = mix(13.3, 14.95, c.w) - 0.25 * b.z;
+  float t0 = max(12.0 + 0.45 * b.w, t1 - 1.35 - 0.35 * b.w);
+  float x = clamp((T - t0) / max(t1 - t0, 0.01), 0.0, 1.0);
+  if (x > 0.0) {
+    float k = x * x * x * (x * (6.0 * x - 15.0) + 10.0);
+    vec3 A = q - CC, G = g - CC;
+    float ra = length(A.xz), rb = length(G.xz), fa = atan(A.z, A.x), fb = atan(G.z, G.x);
+    float f = fa + (mod(fb - fa + PI, 2.0 * PI) - PI) * k + 1.1 * sin(PI * k);
+    float R = mix(ra, rb, k);
+    P = vec3(CC.x + R * cos(f), mix(q.y, g.y, k), CC.z + R * sin(f));
+    C = mix(C, ice * 1.35, smoothstep(0.70, 1.0, x)) * (1.0 + 0.8 * exp(-pow((x - 1.0) / 0.06, 2.0)));
+    float sd = smoothstep(0.10, -0.06, c.y - (T < 6.0 ? 0.75 : -0.72 + 1.47 * smoothstep(14.15, 15.2, T)));
+    C *= 1.0 - 0.85 * sd;
+  }
+  if ((T < 0.75 && !hot) || (left < 0.0 && x <= 0.0) || P.y < -0.02) {
+    gl_Position = vec4(9.0); gl_PointSize = 0.0; col = vec3(0.0); return;
+  }
+  if (MIR > 0.0) { P.y = -0.04 - P.y; C *= MIR * exp(P.y * 0.75); }
+  vec3 d = P - EYE;
+  float z = dot(d, CW_);
+  gl_Position = vec4(dot(d, CU) / z / (ASP * TF), dot(d, CV) / z / TF + SHY, 0.0, 1.0);
+  gl_PointSize = max(2.2, 4.8 * PSCALE * (4.8 / max(z, 1.2)));
+  col = C * GAIN;
+}`;
+
+const DOT_FS = `#version 300 es
+precision highp float;
+in vec3 col;
+out vec4 o;
+void main() {
+  vec2 p = (gl_PointCoord - 0.5) * 4.2;
+  o = vec4(col * exp(-dot(p, p) * 1.15) * 0.38, 1.0);
+}`;
+
+const FROST_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a;
+uniform vec3 EYE, CW_, CU, CV;
+uniform float GT, GI, FG, BA, PH, ASP, TF, SHY, PSCALE, GAIN;
+out vec3 col;
+void main() {
+  float dt = GT - a.z;
+  if (dt < 0.0) { gl_Position = vec4(9.0); gl_PointSize = 0.0; col = vec3(0.0); return; }
+  float R = length(a.xy);
+  float li = GI * 0.42 / (0.36 + R * R) + 0.9 * BA * exp(-pow((R - PH * 2.0) / 0.18, 2.0)) * (1.0 - PH);
+  float hot = FG * exp(-dt / 0.16);
+  col = (vec3(0.14, 0.46, 1.08) * (li + 0.06) * (1.0 - 0.18 * a.w) + vec3(0.45, 0.85, 1.12) * hot * 1.8)
+      * 0.22 * (a.w > 8.0 ? 0.34 * exp(-R * 1.3) : 1.0) * GAIN;
+  vec3 d = vec3(a.x, -0.02, a.y) - EYE;
+  float z = dot(d, CW_);
+  gl_Position = vec4(dot(d, CU) / z / (ASP * TF), dot(d, CV) / z / TF + SHY, 0.0, 1.0);
+  gl_PointSize = max(1.4, 3.4 * PSCALE);
+}`;
+
+const FIELD_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 f0; // x, z, size, yaw
+layout(location = 1) in vec4 f1; // born, free, tint, 0
+uniform vec3 EYE, CW_, CU, CV;
+uniform float T, RING, ASP, TF, SHY, PSCALE, MIR;
+out vec3 col;
+void main() {
+  float x = (T - f1.x) / 1.75;
+  float age = T - f1.y;
+  if (x < 0.0 || age > 4.2) { gl_Position = vec4(9.0); gl_PointSize = 0.0; col = vec3(0.0); return; }
+  float grow = min(x, 1.0);
+  float R = length(f0.xy);
+  float lift = age > 0.0 ? age * (0.28 + 0.38 * f1.z) : 0.0;
+  vec3 P = vec3(f0.x, 0.14 * f0.z * grow + lift, f0.y);
+  if (MIR > 0.0) P.y = -0.04 - P.y;
+  vec3 d = P - EYE;
+  float z = dot(d, CW_);
+  if (z < 0.8) { gl_Position = vec4(9.0); gl_PointSize = 0.0; col = vec3(0.0); return; }
+  float ringBoost = 1.0 + 1.8 * exp(-pow((R - RING) / (0.6 + 0.10 * R), 2.0));
+  float fade = grow * (age > 0.0 ? (1.0 - smoothstep(1.2, 4.2, age)) * 1.15 : 1.0);
+  float sz = clamp((f0.z * 115.0 * PSCALE) / z, 3.0, 86.0 * PSCALE);
+  gl_PointSize = age > 0.0 ? sz * (0.45 + 0.3 * sin(age * 4.0 + f1.z * 10.0)) : sz;
+  vec3 base = mix(vec3(0.28, 0.72, 1.15), vec3(0.76, 0.92, 1.12), f1.z);
+  col = base * ringBoost * fade * exp(-max(z - 7.0, 0.0) / 22.0) * (MIR > 0.0 ? MIR * 0.55 : 1.0);
+  gl_Position = vec4(dot(d, CU) / z / (ASP * TF), dot(d, CV) / z / TF + SHY, 0.0, 1.0);
+}`;
+
+const FIELD_FS = `#version 300 es
+precision highp float;
+in vec3 col;
+out vec4 o;
+void main() {
+  vec2 p = (gl_PointCoord - 0.5) * 2.0;
+  float r = length(p);
+  if (r > 1.0) discard;
+  float a = atan(p.y, p.x);
+  float petals = 0.52 + 0.48 * pow(max(abs(cos(a * 3.0)), 1e-5), 1.6);
+  float rim = exp(-pow((r - petals * 0.72) / 0.22, 2.0)) * 0.65;
+  float core = exp(-r * r * 14.0) * 1.35;
+  float body = smoothstep(petals, petals * 0.15, r) * 0.35;
+  vec3 c = col * (body + rim) + vec3(1.5, 0.76, 0.34) * core * length(col) * 0.65;
+  o = vec4(c * 0.48, 1.0);
+}`;
+
+const SNOW_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a; // pos(3), size(1)
+layout(location = 1) in vec4 b; // phase(3), spin(1)
+layout(location = 2) in vec4 c; // sway(2), turns(2)
+uniform vec3 EYE, CW_, CU, CV;
+uniform float T, ASP, TF, SHY, PSCALE;
+out vec3 col;
+out float rot;
+out float big;
+void main() {
+  float ang = 6.2831853 * T / ${T_END.toFixed(4)};
+  vec3 p = a.xyz;
+  p.y = mod(p.y - ${SNOW_TOP.toFixed(1)} * T / ${T_END.toFixed(4)}, ${SNOW_TOP.toFixed(1)});
+  p.x += c.x * sin(c.z * ang + b.x);
+  p.z += c.y * sin(c.w * ang + b.y);
+  vec3 d = p - EYE;
+  float z = dot(d, CW_);
+  if (z < 0.7) { gl_Position = vec4(9.0); gl_PointSize = 0.0; col = vec3(0.0); rot = 0.0; big = 0.0; return; }
+  float sz = a.w * 4.5 * PSCALE / z;
+  float al = 0.55 * clamp((z - 0.7) / 0.9, 0.0, 1.0)
+           * clamp(p.y / 0.25, 0.0, 1.0) * clamp((${SNOW_TOP.toFixed(1)} - p.y) / 0.8, 0.0, 1.0);
+  gl_Position = vec4(dot(d, CU) / z / (ASP * TF), dot(d, CV) / z / TF + SHY, 0.0, 1.0);
+  gl_PointSize = clamp(sz, 2.2, 34.0 * PSCALE);
+  rot = b.z + b.w * ang;
+  big = step(7.5 * PSCALE, sz);
+  col = vec3(0.48, 0.78, 1.05) * al;
+}`;
+
+const SNOW_FS = `#version 300 es
+precision highp float;
+in vec3 col;
+in float rot;
+in float big;
+out vec4 o;
+float ln(vec2 p, vec2 a, vec2 b) {
+  vec2 d = b - a;
+  return length(p - a - d * clamp(dot(p - a, d) / dot(d, d), 0.0, 1.0));
+}
+void main() {
+  vec2 p = (gl_PointCoord - 0.5) * 2.0;
+  float r = length(p);
+  if (big < 0.5) {
+    o = vec4(col * exp(-r * r * 5.0), 1.0);
+    return;
+  }
+  float f = abs(mod(atan(p.y, p.x) + rot + 0.5236, 1.0472) - 0.5236);
+  vec2 q = vec2(cos(f), sin(f)) * r;
+  float d = min(ln(q, vec2(0.0), vec2(0.92, 0.0)),
+                min(ln(q, vec2(0.36, 0.0), vec2(0.52, 0.27)),
+                    ln(q, vec2(0.64, 0.0), vec2(0.76, 0.20))));
+  o = vec4(col * (exp(-d * d * 240.0) + 0.08 * exp(-r * r * 8.0)), 1.0);
+}`;
+
+const DOWN_FS = `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform sampler2D S;
+uniform vec2 TEXEL;
+out vec4 o;
+void main() {
+  vec4 c = texture(S, uv) * 4.0;
+  c += texture(S, uv + TEXEL * vec2(-1.0, -1.0));
+  c += texture(S, uv + TEXEL * vec2( 1.0, -1.0));
+  c += texture(S, uv + TEXEL * vec2(-1.0,  1.0));
+  c += texture(S, uv + TEXEL * vec2( 1.0,  1.0));
+  o = c * 0.125;
+}`;
+
+const UP_FS = `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform sampler2D S, B;
+uniform vec2 TEXEL;
+uniform float K;
+out vec4 o;
+void main() {
+  vec4 c = texture(S, uv) * 4.0
+         + (texture(S, uv + vec2(TEXEL.x, 0.0)) + texture(S, uv - vec2(TEXEL.x, 0.0))
+          + texture(S, uv + vec2(0.0, TEXEL.y)) + texture(S, uv - vec2(0.0, TEXEL.y))) * 2.0
+         + texture(S, uv + TEXEL) + texture(S, uv - TEXEL)
+         + texture(S, uv + vec2(TEXEL.x, -TEXEL.y)) + texture(S, uv + vec2(-TEXEL.x, TEXEL.y));
+  o = texture(B, uv) + c * (K / 16.0);
+}`;
+
+const FINAL_FS = `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform sampler2D S, B;
+uniform vec2 TEXEL;
+out vec4 o;
+void main() {
+  // subtle 4-tap unsharp mask lifts crisp ice petal veins, barbs, frost & distant flowers
+  vec3 sc = texture(S, uv).rgb;
+  vec3 blur4 = (texture(S, uv + vec2(TEXEL.x, 0.0)).rgb + texture(S, uv - vec2(TEXEL.x, 0.0)).rgb
+              + texture(S, uv + vec2(0.0, TEXEL.y)).rgb + texture(S, uv - vec2(0.0, TEXEL.y)).rgb) * 0.25;
+  vec3 sharp = max(sc + (sc - blur4) * 0.56, vec3(0.0));
+  vec3 c = sharp * 1.26 + texture(B, uv).rgb * vec3(0.85, 0.97, 1.12) * 0.26;
+  float m = max(c.r, max(c.g, c.b));
+  vec2 v = uv - 0.5;
+  vec3 x = 1.0 - exp(-1.45 * c);
+  vec3 h = c / max(m, 1e-4) * (1.0 - exp(-1.45 * m));
+  c = mix(x, h, 0.45);
+  c += vec3(0.0010, 0.0022, 0.0085) * (1.0 - 0.8 * dot(v, v));
+  c *= 1.0 - 0.50 * dot(v, v);
+  c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+  o = vec4(c, 1.0);
+}`;
+
+// ------------------------------------------------------------------ scene builder
+const flower = buildFlower();
+const pYawArr = new Float32Array(28), pBornArr = new Float32Array(28), pFreeArr = new Float32Array(28), pRingArr = new Float32Array(28), pAngArr = new Float32Array(28);
+flower.parts.forEach((m, i) => {
+  pYawArr[i] = m.yaw; pBornArr[i] = m.born; pFreeArr[i] = m.free; pRingArr[i] = m.ring;
+});
+
+function makeTex(w, h) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, hdrIF, Math.max(1, w), Math.max(1, h), 0, gl.RGBA, hdrType, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, hdrFilter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, hdrFilter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function makeFB(tex) {
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return fb;
+}
+
+const quadVao = gl.createVertexArray();
+const iceVao = gl.createVertexArray();
+gl.bindVertexArray(iceVao);
+const iceBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, iceBuf);
+gl.bufferData(gl.ARRAY_BUFFER, flower.tris, gl.STATIC_DRAW);
+const FSZ = 4, IS = 11 * FSZ;
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, IS, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, IS, 12);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, IS, 24);
+gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, IS, 32);
+gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, IS, 36);
+gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 1, gl.FLOAT, false, IS, 40);
+const iceVertCount = flower.tris.length / 11;
+
+// Instanced TRUE 3D ice flower field (draws up to 96 sculpted 17-petal flowers + reflections in 1 draw call!)
+const FIELD3D_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+layout(location = 2) in vec2 aSt;
+layout(location = 3) in float aPart;
+layout(location = 4) in float aFlag;
+layout(location = 5) in float aTone;
+layout(location = 6) in vec4 f0; // x, z, size, yaw
+layout(location = 7) in vec4 f1; // born, free, tint, 0
+uniform vec3 EYE, CW_, CU, CV;
+uniform float ASP, TF, SHY, T, MIR;
+uniform float P_BORN[28];
+out vec3 P, N, Q;
+out vec2 su;
+flat out vec4 inf;
+flat out float pt;
+void main() {
+  float w = (T - f1.x) / 1.75;
+  if (w <= 0.0 || T - f1.y > 3.0) { gl_Position = vec4(9.0, 9.0, 9.0, 1.0); return; }
+  w = min(w, 1.0);
+  float gw = 2.25 * w * (1.6 - 0.6 * w);
+  float TT = T - f1.y;
+  int p = int(aPart + 0.5);
+  float hot = step(0.5, mod(aFlag, 2.0));
+  Q = aPos;
+  float cy = cos(f0.w), sy = sin(f0.w);
+  vec3 q = vec3(cy * aPos.x + sy * aPos.z, aPos.y, -sy * aPos.x + cy * aPos.z) * f0.z + vec3(f0.x, 0.0, f0.y);
+  vec3 n = vec3(cy * aNrm.x + sy * aNrm.z, aNrm.y, -sy * aNrm.x + cy * aNrm.z);
+  P = q; N = n; su = aSt; pt = aPart;
+  inf = vec4(gw - P_BORN[p], TT - P_BORN[p] * 0.25, hot, 0.90);
+  if (MIR > 0.0) q.y = -0.04 - q.y;
+  vec3 d = q - EYE;
+  float z = dot(d, CW_);
+  gl_Position = z < 0.6 ? vec4(9.0, 9.0, 9.0, 1.0)
+                        : vec4(dot(d, CU) / (ASP * TF), dot(d, CV) / TF + SHY * z, 0.0, z);
+}`;
+
+// Water sprinkle droplets erupting from clicked cracks in the snow/ice!
+const SPRINKLE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 aPosSz; // x, y, z, size
+layout(location = 1) in vec4 aColA;  // r, g, b, alpha
+uniform vec3 EYE, CW_, CU, CV;
+uniform float ASP, TF, SHY, PSCALE;
+out vec4 vCol;
+void main() {
+  vec3 d = aPosSz.xyz - EYE;
+  float z = dot(d, CW_);
+  if (z < 0.35 || aColA.a <= 0.005) { gl_Position = vec4(9.0); gl_PointSize = 0.0; vCol = vec4(0.0); return; }
+  gl_Position = vec4(dot(d, CU) / z / (ASP * TF), dot(d, CV) / z / TF + SHY, 0.0, 1.0);
+  gl_PointSize = clamp(aPosSz.w * PSCALE / z, 2.0, 26.0 * PSCALE);
+  vCol = aColA;
+}`;
+const SPRINKLE_FS = `#version 300 es
+precision highp float;
+in vec4 vCol;
+out vec4 o;
+void main() {
+  vec2 p = (gl_PointCoord - 0.5) * 2.0;
+  float r2 = dot(p, p);
+  if (r2 > 1.0) discard;
+  float drop = exp(-r2 * 5.2) + 0.30 * exp(-r2 * 1.8);
+  o = vec4(vCol.rgb * vCol.a * drop, 1.0);
+}`;
+
+const pIce = makeProgram(ICE_VS, ICE_FS);
+const pField3D = makeProgram(FIELD3D_VS, ICE_FS);
+const pGrain = makeProgram(GRAIN_VS, DOT_FS);
+const pFrost = makeProgram(FROST_VS, DOT_FS);
+const pField = makeProgram(FIELD_VS, FIELD_FS);
+const pSnow = makeProgram(SNOW_VS, SNOW_FS);
+const pSprinkle = makeProgram(SPRINKLE_VS, SPRINKLE_FS);
+const pDown = makeProgram(QUAD_VS, DOWN_FS);
+const pUp = makeProgram(QUAD_VS, UP_FS);
+const pFinal = makeProgram(QUAD_VS, FINAL_FS);
+
+const MAX_SPRINKLES = 640;
+const sprinkleArr = new Float32Array(MAX_SPRINKLES * 8);
+const sprinkleVao = gl.createVertexArray();
+gl.bindVertexArray(sprinkleVao);
+const sprinkleBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, sprinkleBuf);
+gl.bufferData(gl.ARRAY_BUFFER, sprinkleArr.byteLength, gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+
+const activeCracks = [];   // { x, z, age, seed }
+const crackVec = new Float32Array(6 * 4);
+const sprinkles = [];      // { x, y, z, vx, vy, vz, age, life, size, mist }
+
+gl.useProgram(pIce.p);
+gl.uniform1fv(pIce.u.P_YAW, pYawArr);
+gl.uniform1fv(pIce.u.P_BORN, pBornArr);
+gl.uniform1fv(pIce.u.P_FREE, pFreeArr);
+gl.uniform1fv(pIce.u.P_RING, pRingArr);
+gl.useProgram(pField3D.p);
+gl.uniform1fv(pField3D.u.P_BORN, pBornArr);
+gl.useProgram(pGrain.p);
+gl.uniform1fv(pGrain.u.P_YAW, pYawArr);
+
+let mode = "auto";
+let activeQ = autoQuality();
+let dynScale = 1.0;
+let res = null;
+
+function disposeTier() {
+  if (!res) return;
+  [res.pWorld.p, res.pGem.p].forEach(p => gl.deleteProgram(p));
+  [res.grainBuf, res.frostBuf, res.fieldBuf, res.snowBuf].forEach(b => gl.deleteBuffer(b));
+  [res.grainVao, res.frostVao, res.fieldVao, res.field3DVao, res.snowVao].forEach(v => gl.deleteVertexArray(v));
+  disposeTargets();
+}
+function disposeTargets() {
+  if (!res || !res.rt) return;
+  const rt = res.rt;
+  gl.deleteTexture(rt.hdr); gl.deleteFramebuffer(rt.fHdr);
+  rt.mip.forEach(m => { gl.deleteTexture(m.t); gl.deleteFramebuffer(m.f); });
+  rt.blur.forEach(m => { gl.deleteTexture(m.t); gl.deleteFramebuffer(m.f); });
+  res.rt = null;
+}
+function buildTargets(w, h) {
+  disposeTargets();
+  const bl = res.cfg.bloom;
+  const hdr = makeTex(w, h), fHdr = makeFB(hdr);
+  const mip = [], blur = [];
+  for (let i = 1; i <= bl + 1; i++) {
+    const mw = Math.max(2, w >> i), mh = Math.max(2, h >> i);
+    const t = makeTex(mw, mh); mip.push({ t, f: makeFB(t), w: mw, h: mh });
+  }
+  for (let i = 1; i <= bl; i++) {
+    const mw = Math.max(2, w >> i), mh = Math.max(2, h >> i);
+    const t = makeTex(mw, mh); blur.push({ t, f: makeFB(t), w: mw, h: mh });
+  }
+  res.rt = { w, h, hdr, fHdr, mip, blur };
+}
+
+function buildTier(q) {
+  disposeTier();
+  activeQ = q;
+  const cfg = PRESETS[q];
+  const grains = buildGrains(flower, cfg.grainsPerPetal, cfg.heartGrains);
+  const frost = buildFrost(flower.frostSegs, cfg.frostPts);
+  const field = buildField(cfg.fieldCount);
+  const snow = buildSnow(cfg.snow);
+
+  const grainVao = gl.createVertexArray(); gl.bindVertexArray(grainVao);
+  const grainBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, grainBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, grains, gl.STATIC_DRAW);
+  for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 64, i * 16); }
+
+  const frostVao = gl.createVertexArray(); gl.bindVertexArray(frostVao);
+  const frostBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, frostBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, frost, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+
+  const fieldVao = gl.createVertexArray(); gl.bindVertexArray(fieldVao);
+  const fieldBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, fieldBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, field, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+
+  // Instanced VAO combining the shared 17-petal ice mesh with field transform instances
+  const field3DVao = gl.createVertexArray(); gl.bindVertexArray(field3DVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, iceBuf);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, IS, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, IS, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, IS, 24);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, IS, 32);
+  gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, IS, 36);
+  gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 1, gl.FLOAT, false, IS, 40);
+  gl.bindBuffer(gl.ARRAY_BUFFER, fieldBuf);
+  gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 4, gl.FLOAT, false, 32, 0);  gl.vertexAttribDivisor(6, 1);
+  gl.enableVertexAttribArray(7); gl.vertexAttribPointer(7, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(7, 1);
+
+  const snowVao = gl.createVertexArray(); gl.bindVertexArray(snowVao);
+  const snowBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, snowBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, snow, gl.STATIC_DRAW);
+  for (let i = 0; i < 3; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 48, i * 16); }
+
+  res = {
+    cfg,
+    pWorld: makeProgram(QUAD_VS, worldFS(cfg)),
+    pGem: makeProgram(QUAD_VS, gemFS(cfg)),
+    grainVao, grainBuf, grainCount: grains.length / 16,
+    frostVao, frostBuf, frostCount: frost.length / 4,
+    fieldVao, field3DVao, fieldBuf, fieldCount: field.length / 8,
+    field3DCount: Math.min(cfg.field3D, field.length / 8),
+    snowVao, snowBuf, snowCount: snow.length / 12,
+    rt: null,
+  };
+  resize();
+}
+
+function resize() {
+  const vw = Math.max(1, window.innerWidth), vh = Math.max(1, window.innerHeight);
+  const dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 1.75);
+  const s = res ? res.cfg.scale * dynScale : 1.0;
+  const maxDim = isMobile ? 960 : 1440;
+  let rw = Math.max(240, Math.round(vw * dpr * s));
+  let rh = Math.max(240, Math.round(vh * dpr * s));
+  const peak = Math.max(rw, rh);
+  if (peak > maxDim) { const k = maxDim / peak; rw = Math.round(rw * k); rh = Math.round(rh * k); }
+  canvas.width = Math.max(1, Math.round(vw * dpr));
+  canvas.height = Math.max(1, Math.round(vh * dpr));
+  if (res && (!res.rt || res.rt.w !== rw || res.rt.h !== rh)) buildTargets(rw, rh);
+}
+
+buildTier(activeQ);
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 120));
+if (window.visualViewport) window.visualViewport.addEventListener("resize", resize);
+
+// ------------------------------------------------------------------ rendering
+function setView(u, cam, asp, cc, cr, sol, ba, ph) {
+  // Keep the full flower inside the frame on tall narrow phones while filling widescreens edge-to-edge
+  const tf = asp < 0.72 ? TAN * (0.72 / asp) * 0.86 : TAN;
+  if (u.EYE) gl.uniform3fv(u.EYE, cam.eye);
+  if (u.CW_) gl.uniform3fv(u.CW_, cam.w);
+  if (u.CU) gl.uniform3fv(u.CU, cam.u);
+  if (u.CV) gl.uniform3fv(u.CV, cam.v);
+  if (u.ASP) gl.uniform1f(u.ASP, asp);
+  if (u.TF) gl.uniform1f(u.TF, tf);
+  if (u.SHY) gl.uniform1f(u.SHY, SHIFT);
+  if (u.CC) gl.uniform3fv(u.CC, cc);
+  if (u.CR) gl.uniformMatrix3fv(u.CR, false, cr);
+  if (u.SOL) gl.uniform1f(u.SOL, sol);
+  if (u.BA) gl.uniform1f(u.BA, ba);
+  if (u.PH) gl.uniform1f(u.PH, ph);
+}
+
+function drawFrame(t) {
+  const { rt, cfg, pWorld, pGem } = res;
+  const w = rt.w, h = rt.h, asp = w / h;
+  const pscale = Math.min(w, h) / 720;
+  const early = t < 6;
+  const camBase = camera(t);
+  // Blend user mouse/touch orbit, pan & zoom smoothly onto the cinematic camera!
+  const rel = sub3(camBase.eye, [0, 0.28, 0]);
+  const baseDist = Math.hypot(rel[0], rel[1], rel[2]);
+  const baseEl = Math.asin(clamp(rel[1] / Math.max(baseDist, 1e-4), -1, 1));
+  const baseYaw = Math.atan2(rel[0], rel[2]);
+  const uYaw = baseYaw + orbitYaw;
+  const uEl = clamp(baseEl + orbitPitch, 0.06, 1.38);
+  const uDist = clamp(baseDist * zoom, 1.9, 16.0);
+  const target = [panX, 0.28 + Math.max(0, (camBase.eye[1] - 0.28) * 0.06), panZ];
+  const uEye = add3(target, mul3([Math.sin(uYaw) * Math.cos(uEl), Math.sin(uEl), Math.cos(uYaw) * Math.cos(uEl)], uDist));
+  const uW = norm3(sub3(target, uEye));
+  const uU = norm3(cross3(uW, [0, 1, 0]));
+  const uV = cross3(uU, uW);
+  const cam = { eye: uEye, w: uW, u: uU, v: uV };
+  const pose = crystalPose(t);
+
+  let beat = 0, phase = 0;
+  for (let n = 0; n < 3; n++) {
+    const b = BEATS[n], a = [1, 0.75, 0.75][n];
+    if (t >= b && t < b + 0.85) {
+      phase = (t - b) / 0.85;
+      beat = a * Math.min(1, (t - b) / 0.06) * (1 - ease(0.75, 1, phase));
+    }
+  }
+  const bSin = beat * Math.sin(Math.PI * Math.min(phase * 1.6, 1));
+  const live = ease(3.5, 5, t) * (1 - ease(7.6, 8.6, t));
+  for (let p = 0; p < flower.parts.length; p++) {
+    const m = flower.parts[p];
+    if (m.kind === "petal") {
+      const opened = ease(0.8 + 0.909 * m.ring, 3.9 + 0.5 * m.ring, t);
+      pAngArr[p] = ((1 - opened) * 7 + live * 0.55 * Math.sin(t * 2.1 + p * 1.7) - 1.5 * bSin) * Math.PI / 180;
+    } else pAngArr[p] = 0;
+  }
+
+  let ring = 0, ringLight = 0;
+  for (let n = 0; n < 3; n++) {
+    const s = t - BEATS[n] - 0.12;
+    if (s >= 0 && s < 2.4 && (n === 2 || t < BEATS[n + 1] + 0.12)) {
+      ring = 0.3 + 1.1 * s + [3.3, 6.0, 52.0][n] * s * s;
+      ringLight = [1.0, 0.55, 0.60][n] * Math.exp(-s / [1.2, 0.9, 0.9][n]) * ease(0, 0.25, s);
+    }
+  }
+  const glow = 0.5 * beat + curve(t, [[0, 1], [1.6, 0.95], [3.6, 0.85], [BEATS[0] + 0.1, 1.15], [6.2, 0.85], [9.6, 0.85], [11.6, 0.8], [14.6, 1]]);
+  let frostLight = curve(t, [[T_HIT - 0.1, 0], [T_HIT, 1], [1.6, 0.7], [3.6, 0.8], [BEATS[0] + 0.1, 1.1], [6.0, 0.7], [9.5, 0.7], [10.6, 0.8], [12.0, 0.5]]);
+  if (t > T_HIT) frostLight += 1.6 * Math.exp(-(t - T_HIT) / 0.16);
+  const frostTip = curve(t, [[1.0, 1], [2.6, 0], [10.3, 0], [10.7, 0.5], [12.0, 0.5]]);
+  const hx = early ? ease(0.6, 1.6, t) : 1 - ease(T_GATHER, 13.7, t);
+  const heart = [pose.center[0] * (1 - hx) + HEART[0] * hx, pose.center[1] * (1 - hx) + HEART[1] * hx, pose.center[2] * (1 - hx) + HEART[2] * hx];
+  const solid = early ? 0.75 - 1.5 * ease(OPEN0 - 0.06, 1.0, t) : -0.72 + 1.47 * ease(SOLID0, SOLID1, t);
+  const opened = early ? 1 - Math.pow(1 - clamp((t - OPEN0) / (OPEN1 - OPEN0), 0, 1), 2.2) : 0;
+  const aurora = curve(t, [[BEATS[1] + 0.1, 0], [BEATS[1] + 1.5, 1], [10.3, 1], [12.2, 0]]);
+  const night = 0.35 + 0.65 * curve(t, [[3.4, 0], [5.4, 0.55], [BEATS[1] + 1.3, 1], [10.3, 1], [12.4, 0]]);
+  const sw = t - T_LIGHT;
+  const windowLight = sw < 0 ? 0 : (1 - Math.exp(-sw / 0.07)) * (1 + 0.9 * Math.exp(-sw / 0.28)) * (1 - ease(10.6, 12, t));
+  const spill = early ? (1 - 0.45 * ease(0.7, 2.6, t)) * (1 - ease(3.0, 5.0, t)) : ease(13.4, 15, t);
+  const mirror = curve(t, [[3.2, 0.17], [6.2, 0.42], [9.8, 0.42], [12.0, 0.17]]);
+  const gw = grown(t);
+  const grainGain = clamp(2400 / cfg.grainsPerPetal, 0.9, 2.2);
+
+  // 1. HDR scene pass
+  gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fHdr);
+  gl.viewport(0, 0, w, h);
+  gl.disable(gl.BLEND);
+  gl.bindVertexArray(quadVao);
+
+  gl.useProgram(pWorld.p);
+  setView(pWorld.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+  gl.uniform1f(pWorld.u.A, aurora);
+  gl.uniform1f(pWorld.u.LOW, night);
+  gl.uniform1f(pWorld.u.LP, 2 * Math.PI * t / T_END);
+  gl.uniform1f(pWorld.u.RING, ring);
+  gl.uniform1f(pWorld.u.RA, ringLight);
+  gl.uniform1f(pWorld.u.WARM, windowLight);
+  gl.uniform1f(pWorld.u.GLOW, spill);
+  gl.uniform1f(pWorld.u.HALF_H, h * 0.5);
+  crackVec.fill(0);
+  for (let i = 0; i < Math.min(6, activeCracks.length); i++) {
+    const ck = activeCracks[i];
+    crackVec[i * 4] = ck.x; crackVec[i * 4 + 1] = ck.z;
+    crackVec[i * 4 + 2] = ck.age; crackVec[i * 4 + 3] = ck.seed;
+  }
+  if (pWorld.u.CRACKS) gl.uniform4fv(pWorld.u.CRACKS, crackVec);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // 2. Crystal pass
+  if (t < 1.8 || t > SOLID0 - 0.1) {
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(pGem.p);
+    setView(pGem.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+    gl.uniform1f(pGem.u.HI, 1.0);
+    gl.uniform1f(pGem.u.OPN, opened);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // 3. Frost branches (additive)
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(pFrost.p);
+  setView(pFrost.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+  gl.uniform1f(pFrost.u.GT, frostReach(t));
+  gl.uniform1f(pFrost.u.GI, frostLight);
+  gl.uniform1f(pFrost.u.FG, frostTip);
+  gl.uniform1f(pFrost.u.PSCALE, pscale);
+  gl.uniform1f(pFrost.u.GAIN, clamp(10000 / cfg.frostPts, 0.9, 2.2));
+  gl.bindVertexArray(res.frostVao);
+  gl.drawArrays(gl.POINTS, 0, res.frostCount);
+
+  // 4. Ice flower mesh (mirror + direct)
+  if (t > 0.7 && t < 13.2) {
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(pIce.p);
+    setView(pIce.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+    gl.uniform3fv(pIce.u.HP, heart);
+    gl.uniform1f(pIce.u.T, t);
+    gl.uniform1f(pIce.u.GROW, gw);
+    gl.uniform1f(pIce.u.HI, glow);
+    gl.uniform1f(pIce.u.A, aurora);
+    gl.uniform1f(pIce.u.LOW, night);
+    gl.uniform1fv(pIce.u.P_ANG, pAngArr);
+    gl.bindVertexArray(iceVao);
+    gl.uniform1f(pIce.u.MIR, mirror * 1.1);
+    gl.drawArrays(gl.TRIANGLES, 0, iceVertCount);
+    gl.uniform1f(pIce.u.MIR, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, iceVertCount);
+  }
+
+  // 5. Lush 3D field of blooming ice flowers + shimmering distant meadow!
+  if (t > BEATS[0] && t < FIELD_END) {
+    // Near & mid field: TRUE 3D sculpted 17-petal flowers (instanced!)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(pField3D.p);
+    setView(pField3D.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+    gl.uniform3fv(pField3D.u.HP, [0, 0.24, 0]);
+    gl.uniform1f(pField3D.u.T, t);
+    gl.uniform1f(pField3D.u.A, aurora);
+    gl.uniform1f(pField3D.u.LOW, night);
+    gl.bindVertexArray(res.field3DVao);
+    if (activeQ === "high") {
+      gl.uniform1f(pField3D.u.MIR, mirror * 0.9);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, iceVertCount, res.field3DCount);
+    }
+    gl.uniform1f(pField3D.u.MIR, 0.0);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, iceVertCount, res.field3DCount);
+
+    // Full meadow shimmer (all 160-336 flowers out to the horizon!)
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(pField.p);
+    setView(pField.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+    gl.uniform1f(pField.u.T, t);
+    gl.uniform1f(pField.u.RING, ring);
+    gl.uniform1f(pField.u.PSCALE, pscale);
+    gl.bindVertexArray(res.fieldVao);
+    if (activeQ !== "low") {
+      gl.uniform1f(pField.u.MIR, mirror);
+      gl.drawArrays(gl.POINTS, 0, res.fieldCount);
+    }
+    gl.uniform1f(pField.u.MIR, 0.0);
+    gl.drawArrays(gl.POINTS, 0, res.fieldCount);
+  }
+
+  // 6. Main flower grains + dissolving/gathering spiral
+  gl.useProgram(pGrain.p);
+  setView(pGrain.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+  gl.uniform3fv(pGrain.u.HP, heart);
+  gl.uniform1f(pGrain.u.T, t);
+  gl.uniform1f(pGrain.u.GROW, gw);
+  gl.uniform1f(pGrain.u.HI, glow);
+  gl.uniform1f(pGrain.u.PSCALE, pscale);
+  gl.uniform1f(pGrain.u.GAIN, grainGain);
+  gl.uniform1fv(pGrain.u.P_ANG, pAngArr);
+  gl.bindVertexArray(res.grainVao);
+  if (activeQ === "high") {
+    gl.uniform1f(pGrain.u.MIR, mirror);
+    gl.drawArrays(gl.POINTS, 0, res.grainCount);
+  }
+  gl.uniform1f(pGrain.u.MIR, 0.0);
+  gl.drawArrays(gl.POINTS, 0, res.grainCount);
+
+  // 7. Looping snowfall
+  gl.useProgram(pSnow.p);
+  setView(pSnow.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+  gl.uniform1f(pSnow.u.T, t);
+  gl.uniform1f(pSnow.u.PSCALE, pscale);
+  gl.bindVertexArray(res.snowVao);
+  gl.drawArrays(gl.POINTS, 0, res.snowCount);
+
+  // 7b. Water sprinkle droplets spraying out of clicked ice/snow cracks
+  if (sprinkles.length > 0) {
+    let sn = 0;
+    for (let i = 0; i < sprinkles.length && sn < MAX_SPRINKLES; i++) {
+      const s = sprinkles[i], al = 1 - s.age / s.life, o = sn * 8;
+      sprinkleArr[o] = s.x; sprinkleArr[o + 1] = s.y; sprinkleArr[o + 2] = s.z;
+      sprinkleArr[o + 3] = s.size * (s.mist ? 1.2 : 0.45 + 0.55 * al);
+      sprinkleArr[o + 4] = s.mist ? 0.55 : 0.72;
+      sprinkleArr[o + 5] = s.mist ? 0.85 : 0.96;
+      sprinkleArr[o + 6] = 1.25;
+      sprinkleArr[o + 7] = al * al * (s.mist ? 0.45 : 1.15);
+      sn++;
+    }
+    gl.useProgram(pSprinkle.p);
+    setView(pSprinkle.u, cam, asp, pose.center, pose.R, solid, beat, phase);
+    gl.uniform1f(pSprinkle.u.PSCALE, pscale);
+    gl.bindVertexArray(sprinkleVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, sprinkleBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, sprinkleArr.subarray(0, sn * 8));
+    gl.drawArrays(gl.POINTS, 0, sn);
+  }
+
+  // 8. Bloom downsample + upsample + final tone map
+  gl.disable(gl.BLEND);
+  gl.bindVertexArray(quadVao);
+  let src = rt.hdr, sw2 = rt.w, sh2 = rt.h;
+  gl.useProgram(pDown.p);
+  for (const m of rt.mip) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, m.f);
+    gl.viewport(0, 0, m.w, m.h);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src);
+    gl.uniform1i(pDown.u.S, 0);
+    gl.uniform2f(pDown.u.TEXEL, 1 / sw2, 1 / sh2);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    src = m.t; sw2 = m.w; sh2 = m.h;
+  }
+  gl.useProgram(pUp.p);
+  for (let i = rt.blur.length - 1; i >= 0; i--) {
+    const b = rt.blur[i], base = rt.mip[i];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, b.f);
+    gl.viewport(0, 0, b.w, b.h);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, base.t);
+    gl.uniform1i(pUp.u.S, 0);
+    gl.uniform1i(pUp.u.B, 1);
+    gl.uniform2f(pUp.u.TEXEL, 1 / sw2, 1 / sh2);
+    gl.uniform1f(pUp.u.K, 0.62);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    src = b.t; sw2 = b.w; sh2 = b.h;
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(pFinal.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, rt.hdr);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, src);
+  gl.uniform1i(pFinal.u.S, 0);
+  gl.uniform1i(pFinal.u.B, 1);
+  if (pFinal.u.TEXEL) gl.uniform2f(pFinal.u.TEXEL, 1 / rt.w, 1 / rt.h);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ------------------------------------------------------------------ wordless fullscreen + smooth mouse/touch camera controls
+let elapsed = 0, paused = false;
+let last = performance.now(), fpsFrames = 0, fpsTimer = last, smoothedFps = 60, autoCooldown = 0;
+
+// Camera control state (drag = orbit 360°, right-drag/Shift+drag/2-finger = pan, wheel/pinch = zoom, dblclick/R = reset)
+let orbitYaw = 0, orbitPitch = 0, zoom = 1.0, panX = 0, panZ = 0;
+let tYaw = 0, tPitch = 0, tZoom = 1.0, tPanX = 0, tPanZ = 0;
+let dragBtn = -1, lastX = 0, lastY = 0, downX = 0, downY = 0, didDrag = false;
+const touches = new Map();
+let pinchDist0 = 0, pinchZoom0 = 1.0;
+
+function spawnCrackAt(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+  const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+  const asp = rect.width / Math.max(1, rect.height);
+  const tf = asp < 0.72 ? TAN * (0.72 / asp) * 0.86 : TAN;
+  const camBase = camera(elapsed);
+  const rel = sub3(camBase.eye, [0, 0.28, 0]);
+  const bDist = Math.hypot(rel[0], rel[1], rel[2]);
+  const bEl = Math.asin(clamp(rel[1] / Math.max(bDist, 1e-4), -1, 1));
+  const bYaw = Math.atan2(rel[0], rel[2]);
+  const uYaw = bYaw + orbitYaw, uEl = clamp(bEl + orbitPitch, 0.06, 1.38), uDist = clamp(bDist * zoom, 1.9, 16.0);
+  const target = [panX, 0.28 + Math.max(0, (camBase.eye[1] - 0.28) * 0.06), panZ];
+  const eye = add3(target, mul3([Math.sin(uYaw) * Math.cos(uEl), Math.sin(uEl), Math.cos(uYaw) * Math.cos(uEl)], uDist));
+  const cw = norm3(sub3(target, eye)), cu = norm3(cross3(cw, [0, 1, 0])), cv = cross3(cu, cw);
+  const d = norm3(add3(add3(cw, mul3(cu, nx * asp * tf)), mul3(cv, (ny - SHIFT) * tf)));
+  if (d[1] >= -0.015) return; // clicked the sky, not the ice/snow
+  const hitT = (eye[1] + 0.02) / -d[1];
+  if (hitT > 42) return;
+  const hx = eye[0] + d[0] * hitT, hz = eye[2] + d[2] * hitT;
+  const seed = Math.random();
+  if (activeCracks.length >= 6) activeCracks.shift();
+  activeCracks.push({ x: hx, z: hz, age: 0.001, seed });
+  // Burst of realistic crisp diamond water droplets & fine spray mist erupting out of the shattered ice crack!
+  for (let i = 0; i < 120; i++) {
+    const isMist = i >= 82;
+    const ang = Math.random() * 6.2831853;
+    const radOff = isMist ? Math.random() * 0.38 : Math.random() * 0.26;
+    const spd = isMist ? (0.35 + Math.random() * 1.15) : (0.55 + Math.random() * 2.35);
+    sprinkles.push({
+      x: hx + Math.cos(ang) * radOff,
+      y: 0.0,
+      z: hz + Math.sin(ang) * radOff,
+      vx: Math.cos(ang) * spd,
+      vy: isMist ? (0.9 + Math.random() * 1.65) : (1.7 + Math.random() * 3.15),
+      vz: Math.sin(ang) * spd,
+      age: 0,
+      life: isMist ? (0.75 + Math.random() * 0.7) : (0.85 + Math.random() * 0.8),
+      size: isMist ? (28 + Math.random() * 26) : (9 + Math.random() * 14),
+      mist: isMist,
+    });
+  }
+}
+
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("pointerdown", e => {
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  canvas.setPointerCapture?.(e.pointerId);
+  if (touches.size === 1) { dragBtn = e.button; downX = lastX = e.clientX; downY = lastY = e.clientY; didDrag = false; }
+  else if (touches.size === 2) {
+    didDrag = true;
+    const [a, b] = [...touches.values()];
+    pinchDist0 = Math.hypot(a.x - b.x, a.y - b.y);
+    pinchZoom0 = tZoom;
+    lastX = (a.x + b.x) * 0.5; lastY = (a.y + b.y) * 0.5;
+  }
+});
+canvas.addEventListener("pointermove", e => {
+  if (!touches.has(e.pointerId)) return;
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (touches.size === 1) {
+    if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) didDrag = true;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    if (dragBtn === 2 || e.shiftKey) {
+      // right-drag or Shift+drag pans across the frozen lake
+      const cs = Math.cos(tYaw), sn = Math.sin(tYaw), spd = 0.008 * tZoom;
+      tPanX = clamp(tPanX - (dx * cs - dy * sn) * spd, -10, 10);
+      tPanZ = clamp(tPanZ + (dx * sn + dy * cs) * spd, -12, 8);
+    } else {
+      // left-drag / touch orbits smoothly around the flower & lake
+      tYaw -= dx * 0.0055;
+      tPitch = clamp(tPitch + dy * 0.0045, -0.58, 0.85);
+    }
+  } else if (touches.size === 2) {
+    const [a, b] = [...touches.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinchDist0 > 10) tZoom = clamp(pinchZoom0 * (pinchDist0 / Math.max(10, d)), 0.42, 2.5);
+    const mx = (a.x + b.x) * 0.5, my = (a.y + b.y) * 0.5;
+    const dx = mx - lastX, dy = my - lastY; lastX = mx; lastY = my;
+    const cs = Math.cos(tYaw), sn = Math.sin(tYaw), spd = 0.007 * tZoom;
+    tPanX = clamp(tPanX - (dx * cs - dy * sn) * spd, -10, 10);
+    tPanZ = clamp(tPanZ + (dx * sn + dy * cs) * spd, -12, 8);
+  }
+});
+const endPtr = e => {
+  if (e.type === "pointerup" && touches.size === 1 && !didDrag && dragBtn === 0) {
+    spawnCrackAt(e.clientX, e.clientY);
+  }
+  touches.delete(e.pointerId);
+  if (touches.size === 0) dragBtn = -1;
+};
+canvas.addEventListener("pointerup", endPtr);
+canvas.addEventListener("pointercancel", endPtr);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  tZoom = clamp(tZoom * Math.exp(e.deltaY * 0.0011), 0.42, 2.5);
+}, { passive: false });
+
+// Zero-latency, gapless Web Audio music loop locked to video clock (falls back to <audio> on file://)
+const bgm = document.getElementById("bgm");
+let musicMuted = false, audioCtx = null, gainNode = null, audioBuf = null, audioSrc = null;
+let audioPlaying = false, audioOrigin = 0, audioOffset = 0, useFallbackAudio = false;
+let syncedOnce = false;
+
+function initWebAudio() {
+  if (audioCtx) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) { useFallbackAudio = true; return; }
+  try {
+    audioCtx = new AC({ latencyHint: "interactive" });
+    gainNode = audioCtx.createGain();
+    gainNode.gain.value = musicMuted ? 0 : 1;
+    gainNode.connect(audioCtx.destination);
+    // Preload & decode full song into RAM immediately for <5ms start & gapless looping
+    fetch("song.mp3")
+      .then(r => { if (!r.ok) throw new Error("fetch failed"); return r.arrayBuffer(); })
+      .then(buf => audioCtx.decodeAudioData(buf))
+      .then(decoded => {
+        audioBuf = decoded;
+        if (!paused && !musicMuted && audioCtx.state === "running") startBufferPlayback(true);
+      })
+      .catch(() => { useFallbackAudio = true; tryFallbackStart(); });
+  } catch {
+    useFallbackAudio = true;
+  }
+}
+
+function startBufferPlayback(syncVideo = false) {
+  if (!audioBuf || !audioCtx || paused || audioPlaying) return;
+  try {
+    if (bgm && !bgm.paused) { bgm.pause(); } // zero double-play handoff
+    audioSrc = audioCtx.createBufferSource();
+    audioSrc.buffer = audioBuf;
+    audioSrc.loop = true;
+    audioSrc.connect(gainNode);
+    const off = syncVideo && !syncedOnce ? 0 : (audioOffset % audioBuf.duration);
+    audioSrc.start(0, off);
+    audioOrigin = audioCtx.currentTime - off;
+    audioPlaying = true;
+    if (syncVideo && !syncedOnce) {
+      syncedOnce = true;
+      elapsed = 0; // start video & song together at exact beat 0!
+    }
+  } catch {
+    useFallbackAudio = true;
+  }
+}
+
+function stopBufferPlayback() {
+  if (!audioPlaying || !audioSrc) return;
+  try {
+    audioOffset = Math.max(0, audioCtx.currentTime - audioOrigin);
+    audioSrc.stop();
+  } catch {}
+  audioSrc = null;
+  audioPlaying = false;
+}
+
+function tryFallbackStart() {
+  if (!bgm || paused || musicMuted || audioPlaying) return;
+  if (bgm.paused) {
+    if (!syncedOnce) { bgm.currentTime = 0; elapsed = 0; syncedOnce = true; }
+    bgm.play().catch(() => {});
+  }
+}
+
+function tryStartMusic() {
+  if (paused || audioPlaying) return;
+  initWebAudio();
+  if (audioCtx && audioCtx.state === "suspended") {
+    // Call resume() synchronously inside the gesture handler (Safari/iOS/Chrome requirement!)
+    try { audioCtx.resume(); } catch {}
+  }
+  if (audioBuf && audioCtx && audioCtx.state === "running") {
+    startBufferPlayback(!syncedOnce);
+  } else {
+    // Immediate zero-wait fallback to <audio> while Web Audio decodes
+    tryFallbackStart();
+  }
+}
+
+// Kick off decode immediately and try autoplay right away
+initWebAudio();
+tryStartMusic();
+["pointerdown", "touchstart", "touchend", "click", "wheel", "keydown"].forEach(ev =>
+  window.addEventListener(ev, tryStartMusic, { passive: true })
+);
+
+function setQuality(q) {
+  mode = q;
+  dynScale = 1.0;
+  const target = q === "auto" ? autoQuality() : q;
+  if (target !== activeQ) buildTier(target);
+  else resize();
+}
+canvas.addEventListener("dblclick", () => { tYaw = 0; tPitch = 0; tZoom = 1.0; tPanX = 0; tPanZ = 0; });
+window.addEventListener("keydown", e => {
+  if (e.code === "Space") {
+    e.preventDefault();
+    elapsed = 0;
+    if (audioPlaying && audioCtx) { stopBufferPlayback(); audioOffset = 0; startBufferPlayback(false); }
+    else if (useFallbackAudio && bgm && !bgm.paused) { bgm.currentTime = 0; }
+  }
+  else if (e.key === "r" || e.key === "R") { tYaw = 0; tPitch = 0; tZoom = 1.0; tPanX = 0; tPanZ = 0; }
+  else if (e.key === "p" || e.key === "P") {
+    paused = !paused;
+    if (paused) { stopBufferPlayback(); if (bgm) bgm.pause(); }
+    else tryStartMusic();
+  }
+  else if (e.key === "m" || e.key === "M") {
+    musicMuted = !musicMuted;
+    if (gainNode && audioCtx) gainNode.gain.setValueAtTime(musicMuted ? 0 : 1, audioCtx.currentTime);
+    if (bgm) { bgm.muted = musicMuted; if (!musicMuted && !paused && useFallbackAudio) bgm.play().catch(() => {}); }
+  }
+  else if (e.key === "f" || e.key === "F") {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+    else document.exitFullscreen?.().catch(() => {});
+  }
+  else if (e.key === "1") setQuality("auto");
+  else if (e.key === "2") setQuality("low");
+  else if (e.key === "3") setQuality("medium");
+  else if (e.key === "4") setQuality("high");
+});
+
+function loop(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (document.hidden) { requestAnimationFrame(loop); return; }
+  // buttery-smooth inertia damping for mouse/touch camera movement
+  const damp = Math.min(1, dt * 7.5);
+  orbitYaw += (tYaw - orbitYaw) * damp;
+  orbitPitch += (tPitch - orbitPitch) * damp;
+  zoom += (tZoom - zoom) * damp;
+  panX += (tPanX - panX) * damp;
+  panZ += (tPanZ - panZ) * damp;
+  if (!paused) {
+    // Lock animation clock directly to audio clock when playing so song & video never drift!
+    if (audioPlaying && audioCtx && audioCtx.state === "running") {
+      elapsed = ((audioCtx.currentTime - audioOrigin) % T_END + T_END) % T_END;
+    } else {
+      elapsed = (elapsed + dt) % T_END;
+    }
+  }
+  // Advance interactive cracks & water sprinkle droplets
+  for (let i = activeCracks.length - 1; i >= 0; i--) {
+    activeCracks[i].age += dt;
+    if (activeCracks[i].age > 8.5) activeCracks.splice(i, 1);
+  }
+  for (let i = sprinkles.length - 1; i >= 0; i--) {
+    const s = sprinkles[i];
+    s.age += dt;
+    if (s.age >= s.life) { sprinkles.splice(i, 1); continue; }
+    s.vy -= (s.mist ? 2.1 : 5.6) * dt;
+    s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt;
+    if (s.y < 0.0) { s.y = 0.0; s.vy *= -0.28; s.vx *= 0.62; s.vz *= 0.62; }
+  }
+  drawFrame(elapsed);
+
+  fpsFrames++;
+  if (now - fpsTimer >= 400) {
+    const fps = (fpsFrames * 1000) / (now - fpsTimer);
+    smoothedFps = smoothedFps * 0.45 + fps * 0.55;
+    fpsFrames = 0; fpsTimer = now;
+    autoCooldown = Math.max(0, autoCooldown - 0.4);
+    if (mode === "auto" && autoCooldown <= 0) {
+      if (smoothedFps < 42) {
+        if (dynScale > 0.56) { dynScale = Math.max(0.50, dynScale - 0.14); resize(); autoCooldown = 0.8; }
+        else if (activeQ === "high") { dynScale = 1.0; buildTier("medium"); autoCooldown = 1.2; }
+        else if (activeQ === "medium") { dynScale = 1.0; buildTier("low"); autoCooldown = 1.2; }
+      } else if (smoothedFps > 57 && dynScale < 1.0) {
+        dynScale = Math.min(1.0, dynScale + 0.08); resize(); autoCooldown = 2.0;
+      }
+    }
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

@@ -30,6 +30,59 @@ FRAMES = 982                                    # 18 beats at 66 BPM
 T_END = FRAMES / FPS                            # 16.37 s
 BEAT = T_END / 18
 
+# Quality presets. "auto" selects one based on the detected GPU renderer.
+# "ultra" matches the original 1080x1920 render; lower tiers keep the same
+# look while scaling resolution, ray-march steps, MSAA, and grain density.
+PRESETS = {
+    "ultra": dict(
+        scale=1.0, msaa=8, petal_grains=50000, heart_grains=6000,
+        frost_grains=420, frost_haze=60000,
+        field=((16, 90000), (60, 26000), (260, 6500)),
+        snow=5200, gem_ss=4, gem_bounces=6, gem_steps=(56, 22), gem_disp=True,
+        world_steps=(150, 66), world_vor2=True, mirror_grains=True, mirror_field=True,
+        bloom_levels=6, flake_tries=4000,
+    ),
+    "high": dict(
+        scale=2 / 3, msaa=4, petal_grains=22000, heart_grains=2800,
+        frost_grains=200, frost_haze=22000,
+        field=((16, 36000), (60, 10000), (180, 2600)),
+        snow=2800, gem_ss=2, gem_bounces=4, gem_steps=(28, 12), gem_disp=True,
+        world_steps=(84, 36), world_vor2=True, mirror_grains=True, mirror_field=True,
+        bloom_levels=5, flake_tries=2500,
+    ),
+    "medium": dict(
+        scale=0.5, msaa=0, petal_grains=9000, heart_grains=1200,
+        frost_grains=100, frost_haze=8000,
+        field=((10, 12000), (32, 3200), (64, 900)),
+        snow=1400, gem_ss=1, gem_bounces=3, gem_steps=(16, 7), gem_disp=True,
+        world_steps=(48, 22), world_vor2=False, mirror_grains=True, mirror_field=False,
+        bloom_levels=4, flake_tries=1400,
+    ),
+    "low": dict(
+        scale=1 / 3, msaa=0, petal_grains=5000, heart_grains=650,
+        frost_grains=55, frost_haze=4500,
+        field=((8, 6000), (24, 1600), (60, 450)),
+        snow=850, gem_ss=1, gem_bounces=2, gem_steps=(12, 6), gem_disp=False,
+        world_steps=(34, 16), world_vor2=False, mirror_grains=False, mirror_field=False,
+        bloom_levels=3, flake_tries=1000,
+    ),
+}
+PRESET_ORDER = ("low", "medium", "high", "ultra")
+
+
+def pick_quality(gpu_name):
+    """Choose a sensible default preset from the OpenGL renderer string."""
+    s = (gpu_name or "").lower()
+    if any(k in s for k in ("llvmpipe", "swiftshader", "basic render", "software", "hd graphics 4",
+                            "hd graphics 5", "hd graphics 6")):
+        return "low"
+    if any(k in s for k in ("intel", "uhd", "iris", "vega", "radeon(tm) graphics", "apple", "adreno",
+                            "mali", "mesa")):
+        return "medium"
+    if any(k in s for k in ("rtx", "rx 6", "rx 7", "rx 8", "arc a", "arc b")):
+        return "high"
+    return "medium"
+
 # every time below is in seconds
 T_HIT = .36                                     # the crystal touches the ice
 OPEN0, OPEN1 = .60, 1.55                        # its shards tilt outward and become petals
@@ -462,13 +515,13 @@ def on_crystal(g, n, needles):
     return np.concatenate([p1, p2])[o], np.concatenate([n1, n2])[o]
 
 
-def make_grains(flower):
+def make_grains(flower, petal_grains=PETAL_GRAINS, heart_grains=HEART_GRAINS):
     """every grain has a place on the flower and another one on the crystal"""
     g, needles = np.random.default_rng(3), rime(np.random.default_rng(9))
     rows, normals, goals = [], [], []
     for p, m in enumerate(flower.parts):
         hot = m["kind"] == "heart"
-        n = HEART_GRAINS if hot else PETAL_GRAINS
+        n = heart_grains if hot else petal_grains
         T = flower.tris[m["first"]:m["first"] + m["count"]]
         if not hot:
             T = T[T[:, 22] > .5]
@@ -479,7 +532,7 @@ def make_grains(flower):
         else:
             goal, gn = on_crystal(g, n, needles)
             rank = np.zeros(n)
-            goals.append(goal[:4000])
+            goals.append(goal[:min(4000, n)])
         free = T_FREE + m["free"] + (1 - st[:, 0]) * .6 \
             + .10 * np.sin(st[:, 0] * 17 + p * 2.1) * np.cos(st[:, 1] * 5 + p)
         rows.append(np.column_stack([q, np.full(n, p), st, g.random((n, 2)), goal, rank,
@@ -488,27 +541,29 @@ def make_grains(flower):
     return np.concatenate(rows).astype("f4"), np.concatenate(normals).astype("f4"), np.concatenate(goals), g
 
 
-def make_frost(g, segments):
+def make_frost(g, segments, frost_grains=FROST_GRAINS, haze=60000):
     """grains along the frost branches plus a thin haze around the flower"""
     out = []
     for s in segments:
         size = np.hypot(s[2] - s[0], s[3] - s[1])
-        n = int(FROST_GRAINS * size / .25) + 20
+        n = max(6, int(frost_grains * size / .25) + 8)
         f = g.random(n)
         spread = np.where(g.random(n) < .75, .0028, .013)[:, None]
         out.append(np.column_stack([s[:2] + (s[2:4] - s[:2]) * f[:, None] + g.normal(0, 1, (n, 2)) * spread,
                                     s[4] + f * size, np.full(n, s[5]), g.random((n, 2))]))
-    n = 60000
+    n = haze
     r, f = 1.9 * g.random(n) ** .75, g.uniform(0, 2 * np.pi, n)
     out.append(np.column_stack([r * np.cos(f), r * np.sin(f), r * 1.05 + .1, np.full(n, 9.), g.random((n, 2))]))
     return np.concatenate(out).astype("f4")
 
 
-def make_field():
+def make_field(field_cfg=FIELD, total_grains=17 * PETAL_GRAINS + 11 * HEART_GRAINS):
     """(x, z, size, turn, born, free, tint, 0) per flower, and a shuffled order to thin out the grains"""
     g, P, tries = np.random.default_rng(12), [], 0
-    order = g.permutation(17 * PETAL_GRAINS + 11 * HEART_GRAINS)
-    while len(P) < sum(n for n, _ in FIELD) and tries < 200000:
+    order = g.permutation(total_grains)
+    target = sum(n for n, _ in field_cfg)
+    max_tries = max(40000, target * 600)
+    while len(P) < target and tries < max_tries:
         tries += 1
         r = 2.3 + 25 * g.random() ** .72
         a = g.normal(0, .62) if r > 6 else g.uniform(-2.0, 2.0)
@@ -527,7 +582,7 @@ def make_field():
 class Flakes:
     """six-armed snowflakes: some leave the petals and return to the crystal, some splash on impact"""
 
-    def __init__(self, flower, goals):
+    def __init__(self, flower, goals, petal_tries=4000):
         g, cols = np.random.default_rng(4), []
         for p, m in enumerate(flower.parts):
             T = flower.tris[m["first"]:m["first"] + m["count"]]
@@ -540,7 +595,7 @@ class Flakes:
             st = np.stack([T[:, 16:18], T[:, 18:20], T[:, 20:22]], 1)
             if m["kind"] == "petal":
                 area = np.linalg.norm(np.cross(pos[:, 1] - pos[:, 0], pos[:, 2] - pos[:, 0]), axis=1)
-                k, w = g.choice(len(T), 4000, p=area / area.sum()), g.dirichlet((1, 1, 1), 4000)
+                k, w = g.choice(len(T), petal_tries, p=area / area.sum()), g.dirichlet((1, 1, 1), petal_tries)
             q, s = (pos[k] * w[..., None]).sum(1), (st[k] * w[..., None]).sum(1)
             if m["kind"] == "petal":                # evenly spaced, the rim first so the outline stays readable
                 edge, got, rim = np.abs(s[:, 1]) > .90, [], []
@@ -632,7 +687,7 @@ layout(std430, binding = 4) buffer B4 {
     vec4 F[];
 };
 uniform int MODE, BASE;
-uniform float RING, WGT, SOL, OPN;
+uniform float RING, WGT, SOL, OPN, PSCALE, GAIN;
 uniform vec4 PL[@NP@];
 // is the grain behind the crystal body, seen from the camera
 float hidden(vec3 p) {
@@ -680,7 +735,7 @@ void main() {
         ice *= (ax>.215 || fr ? 1.-smoothstep(0., .18, OPN) : 1.)*mix(1., st, smoothstep(0., .35, OPN))
             *(1.-smoothstep(.35, 1., OPN));
     }
-    float PS = 5.;
+    float PS = max(2.2, 5. * PSCALE);
     vec3 P = g, C = ice;
     if (MODE == 0 && hot && T>.62) {
         gl_Position = vec4(9.);
@@ -771,7 +826,7 @@ void main() {
                 C *= (1.15+.55*exp(-age/.35))*(1.-smoothstep(life-1.3, life, age));
                 float big = step(.62, fract(b.z*13.7+b.w*5.1)), lo = min(age/.8, 1.);
                 C *= mix(1., big*1.55, lo);
-                PS = mix(5., 8.5, lo*big);
+                PS = max(3.5, 8.5 * PSCALE);
             }
             float zz = dot(P-EYE, CW_);
             if (zz<.8) {
@@ -818,7 +873,7 @@ void main() {
     float z = dot(d, CW_);
     gl_Position = vec4(dot(d, CU)/z/(ASP*TF), dot(d, CV)/z/TF+SHY, 0, 1);
     gl_PointSize = PS;
-    col = C;
+    col = C * GAIN;
 }
 '''.replace("@NP@", str(NP))
 
@@ -835,7 +890,7 @@ FROST_VS = '''#version 430
 in vec4 a;
 in vec2 b;
 uniform vec3 EYE, CW_, CU, CV;
-uniform float GT, GI, FG, BA, PH, ASP, TF, SHY;
+uniform float GT, GI, FG, BA, PH, ASP, TF, SHY, PSCALE, GAIN;
 out vec3 col;
 void main() {
     float dt = GT-a.z;
@@ -847,22 +902,23 @@ void main() {
     float R = length(a.xy), li = GI*.42/(.36+R*R)+.9*BA*exp(-pow((R-PH*2.)/.18, 2.))*(1.-PH),
         hot = FG*exp(-dt/.16);
     col = (vec3(.12, .42, 1.05)*(li+.05)*(1.-.22*a.w)+vec3(.45, .85, 1.1)*hot*1.7)*.125
-        *(a.w>8. ? .30*exp(-R*1.3) : 1.);
+        *(a.w>8. ? .30*exp(-R*1.3) : 1.) * GAIN;
     vec3 d = vec3(a.x, -.02, a.y)-EYE;
     float z = dot(d, CW_);
     gl_Position = vec4(dot(d, CU)/z/(ASP*TF), dot(d, CV)/z/TF+SHY, 0, 1);
-    gl_PointSize = 5.;
+    gl_PointSize = max(2.0, 5. * PSCALE);
 }
 '''
 
 SPRITE_VS = '''#version 430
 in vec4 a;
 in vec4 b;
+uniform vec2 HALF_RES;
 out vec3 col;
 flat out vec2 k;
 void main() {
-    gl_Position = vec4(a.x/540.-1., 1.-a.y/960., 0, 1);
-    gl_PointSize = max(a.z, 5.)+2.;
+    gl_Position = vec4(a.x/HALF_RES.x-1., 1.-a.y/HALF_RES.y, 0, 1);
+    gl_PointSize = max(a.z, 3.)+2.;
     k = vec2(a.w, a.z);
     col = b.rgb*(b.a);
 }
@@ -1107,6 +1163,7 @@ uniform vec3 EYE, CW_, CU, CV, CC;
 uniform mat3 CR;
 uniform float ASP, TF, SHY, HI, SOL, MK, SA;
 uniform vec4 PL[@NP@];
+uniform vec2 RES;
 out vec4 o;
 @NOISE@
 uniform vec4 SH[@NS@ * @NP@];
@@ -1199,11 +1256,11 @@ vec3 face(vec3 p, int id) {
 // follow the ray inside: collect the bud, a thin iridescent crack and bright edges
 vec3 inside(vec3 p, vec3 d, float ior, float jt) {
     vec3 c = vec3(0), T = vec3(1);
-    for (int b = 0; b<6; b++) {
+    for (int b = 0; b<@GEM_BOUNCES@; b++) {
         float t;
         int id;
         leave(p, d, t, id);
-        int M = b<2 ? 56 : 22;
+        int M = b<2 ? @GEM_STEP0@ : @GEM_STEP1@;
         float st = t/float(M);
         for (int i = 0; i<M; i++) {
             vec3 q = p+d*(float(i)+jt)*st;
@@ -1241,9 +1298,13 @@ vec3 surf(vec3 a, vec3 d, float t, int id, float jt) {
     float F = fres(-dot(d, n), 1.31), e = edge(p, id);
     vec3 q = p-n0*1e-5, c;
     if (BS<0) {
+#if @GEM_DISP@
         vec3 g = inside(q, refract(d, n, 1./1.33), 1.33, jt);
         c = vec3(inside(q, refract(d, n, 1./1.30), 1.30, jt).r, g.g, inside(q, refract(d, n, 1./1.37), 1.37,
             jt).b);
+#else
+        c = inside(q, refract(d, n, 1./1.33), 1.33, jt);
+#endif
     } else c = inside(q, refract(d, n, 1./1.33), 1.33, jt)+vec3(1.3, .55, .22)*.16*HI
         *exp(-dot(p-vec3(0, -.1, 0), p-vec3(0, -.1, 0))/.045);
     c = c*(1.-F)+env(CR*reflect(d, n))*F*2.2;
@@ -1296,10 +1357,13 @@ vec4 shade(vec3 ro, vec3 rd, float jt) {
 }
 void main() {
     vec4 s = vec4(0);
-    vec2 px = 2./vec2(1080., 1920.);
-    for (int i = 0; i<4; i++) {
-        vec2 j = (vec2(i == 0 ? .125 : i == 1 ? -.375 : i == 2 ? .375 : -.125, i == 0 ? .375 : i == 1
-            ? .125 : i == 2 ? -.125 : -.375))*px;
+    vec2 px = 2./RES;
+    const int SS = @GEM_SS@;
+    for (int i = 0; i<SS; i++) {
+        vec2 j = SS == 1 ? vec2(0.) : SS == 2
+            ? vec2(i == 0 ? -.25 : .25, i == 0 ? -.25 : .25) * px
+            : (vec2(i == 0 ? .125 : i == 1 ? -.375 : i == 2 ? .375 : -.125, i == 0 ? .375 : i == 1
+                ? .125 : i == 2 ? -.125 : -.375)) * px;
         vec2 p = uv*2.-1.+j;
         vec3 d = normalize(CW_+CU*p.x*ASP*TF+CV*(p.y-SHY)*TF);
         float jt = (h2(gl_FragCoord.xy+float(i)*17.)+.5)*.5;
@@ -1312,7 +1376,7 @@ void main() {
         }
         s += min(h, vec4(2.2));
     }
-    o = s*.25*vec4(vec3(.50), 1.);
+    o = s*(1./float(SS))*vec4(vec3(.50), 1.);
 }
 '''.replace("@NOISE@", NOISE).replace("@NP@", str(NP)).replace("@NS@", str(len(SHARDS)))
 
@@ -1320,7 +1384,7 @@ void main() {
 WORLD = '''#version 430
 in vec2 uv;
 uniform vec3 EYE, CW_, CU, CV, CC;
-uniform float ASP, TF, SHY, A, LP, RING, RA, LOW, T, WARM, GLOW;
+uniform float ASP, TF, SHY, A, LP, RING, RA, LOW, T, WARM, GLOW, HALF_H;
 out vec4 o;
 @NOISE@
 // curtains with a sharp lower edge; LP makes one full turn per loop
@@ -1395,10 +1459,10 @@ float coast(float az) {
 vec3 land(vec3 ro, vec3 d, float st, int oc) {
     vec3 c = night(d, st);
     float az = atan(d.x, -d.z), sh = -ro.y/coast(az);
-    if (d.y<.20 && LOW>.36) {
+    if (d.y<.20) {
         float t = 54., dt = st>.5 ? .75 : 2., pt = t;
         bool hit = false;
-        for (int i = 0; i<(st>.5 ? 150 : 66); i++) {
+        for (int i = 0; i<(st>.5 ? @WORLD_STEP0@ : @WORLD_STEP1@); i++) {
             vec3 p = ro+d*t;
             if (p.y<hgt(p.xz, oc)) {
                 hit = true;
@@ -1425,10 +1489,11 @@ vec3 land(vec3 ro, vec3 d, float st, int oc) {
             vec3 al = mix(vec3(.020, .026, .045), vec3(.34, .44, .66), snow);
             vec3 li = vec3(.075, .125, .235)*mo*mo*.85+vec3(.0025, .0055, .014)
                 +A*.42*(vec3(.020, .115, .090)*max(n.y, 0.)+vec3(.050, .020, .095)*max(n.x, 0.));
-            vec3 m = al*li*LOW;
+            float mLow = max(LOW, .58);
+            vec3 m = al*li*mLow;
             float fog = 1.-exp(-max(t-60., 0.)/150.)*.96;
             fog = clamp(fog+.35*exp(-p.y*.55), 0., 1.);
-            c = mix(m, vec3(.0022, .0080, .0165)*(LOW+.9*A), fog*.66);
+            c = mix(m, vec3(.0022, .0080, .0165)*(mLow+.9*A), fog*.66);
         }
     }
     // shore and pine trees
@@ -1509,12 +1574,17 @@ void main() {
     // inside the ice: cracks at two depths and frozen bubbles
     vec3 lit = vec3(.030, .095, .19)*(.10+.9*exp(-R*R*.30))+vec3(.012, .070, .072)*A+vec3(.05, .17, .34)*RA
         *exp(-pow((R-RING)/.9, 2.));
-    float px = t*TF/960./max(-d.y, .10);
+    float px = t*TF/HALF_H/max(-d.y, .10);
     vec2 dp = d.xz/-d.y, wv = vec2(vn(g*7.), vn(g*7.+4.))*.045+vec2(vn(g*21.), vn(g*21.+4.))*.012;
-    vec2 v1 = vor(g*.55+wv), v2 = vor((g+dp*.10)*1.5+wv*1.5+7.);
-    float w1 = .0035+px*.42, w2 = .004+px*1.1, on = smoothstep(.30, .62, vn(g*.9+3.));
+    vec2 v1 = vor(g*.55+wv);
+    float w1 = .0035+px*.42;
     float cr = exp(-pow(v1.x/w1, 2.))*(.0035/w1*.6+.4)*(.45+.8*vn(g*5.))+.10*exp(-v1.x/.035)*vn(g*16.)
-        *vn(g*47.)*2.+.40*on*exp(-pow(v2.x/w2, 2.))*(.004/w2*.7+.3);
+        *vn(g*47.)*2.;
+#if @WORLD_VOR2@
+    vec2 v2 = vor((g+dp*.10)*1.5+wv*1.5+7.);
+    float w2 = .004+px*1.1, on = smoothstep(.30, .62, vn(g*.9+3.));
+    cr += .40*on*exp(-pow(v2.x/w2, 2.))*(.004/w2*.7+.3);
+#endif
     float bb = 0.;
     {
         vec2 q = (g+dp*.03)*7.5, i = floor(q), f = fract(q)-.5;
@@ -1589,23 +1659,48 @@ void main() {
 
 # --------------------------------------------------------------- scene
 class Scene:
-    def __init__(self):
-        c = self.ctx = moderngl.create_standalone_context(require=430)
+    def __init__(self, quality="auto", ctx=None, direct=False, aspect=None):
+        if ctx is None:
+            c = self.ctx = moderngl.create_standalone_context(require=430)
+            self._owns_ctx = True
+        else:
+            c = self.ctx = ctx
+            self._owns_ctx = False
+        self.direct = direct
         self.gpu = c.info["GL_RENDERER"]
+        self.quality = pick_quality(self.gpu) if quality == "auto" else quality
+        cfg = self.cfg = PRESETS[self.quality]
+        self.scale = cfg["scale"]
+        self.aspect = aspect or (W / H)
+        self.w, self.h = self._target_size(self.aspect)
+        self.pt_scale = min(self.w, self.h) / 1080.0
+        self.bloom_levels = cfg["bloom_levels"]
+        self.grain_gain = float(np.clip((PETAL_GRAINS / cfg["petal_grains"]) * (self.scale ** 2), 0.75, 2.4))
+        self.frost_gain = float(np.clip((FROST_GRAINS / cfg["frost_grains"]) * (self.scale ** 2), 0.85, 2.6))
+
         flower = Flower()
         self.parts = flower.parts
-        grains, normals, goals, g = make_grains(flower)
+        grains, normals, goals, g = make_grains(flower, cfg["petal_grains"], cfg["heart_grains"])
         self.count = len(grains)
-        self.flakes = Flakes(flower, goals)
-        field, order = make_field()
+        self.flakes = Flakes(flower, goals, cfg["flake_tries"])
+        field, order = make_field(cfg["field"], self.count)
         self.flowers = len(field)
+
+        gem_src = (GEM.replace("@GEM_BOUNCES@", str(cfg["gem_bounces"]))
+                      .replace("@GEM_STEP0@", str(cfg["gem_steps"][0]))
+                      .replace("@GEM_STEP1@", str(cfg["gem_steps"][1]))
+                      .replace("@GEM_DISP@", "1" if cfg["gem_disp"] else "0")
+                      .replace("@GEM_SS@", str(cfg["gem_ss"])))
+        world_src = (WORLD.replace("@WORLD_STEP0@", str(cfg["world_steps"][0]))
+                          .replace("@WORLD_STEP1@", str(cfg["world_steps"][1]))
+                          .replace("@WORLD_VOR2@", "1" if cfg["world_vor2"] else "0"))
 
         def program(vs, fs):
             return c.program(vertex_shader=vs, fragment_shader=fs)
 
         self.p_grain, self.p_frost = program(GRAIN_VS, GRAIN_FS), program(FROST_VS, GRAIN_FS)
         self.p_sprite, self.p_ice = program(SPRITE_VS, SPRITE_FS), program(ICE_VS, ICE_FS)
-        self.p_gem, self.p_world, self.p_copy = program(QUAD, GEM), program(QUAD, WORLD), program(QUAD, COPY)
+        self.p_gem, self.p_world, self.p_copy = program(QUAD, gem_src), program(QUAD, world_src), program(QUAD, COPY)
         self.p_down, self.p_up, self.p_final = program(QUAD, DOWN), program(QUAD, UP), program(QUAD, FINAL)
         self.full = {p: c.vertex_array(p, []) for p in (self.p_gem, self.p_world, self.p_copy, self.p_down,
                                                         self.p_up, self.p_final)}
@@ -1613,14 +1708,21 @@ class Scene:
         def points(a, n):
             return c.vertex_array(self.p_grain, [(c.buffer(a.tobytes()), "4f 4f 4f 4f", "a", "b", "c", "e"),
                                                  (c.buffer(n.tobytes()), "3f 3f", "n1", "n2")])
-        k = order[:FIELD[0][1]]
+        self._bufs = []
+        k = order[:min(cfg["field"][0][1], len(order))]
         self.v_grain, self.v_field = points(grains, normals), points(grains[k], normals[k])
-        self.v_frost = c.vertex_array(self.p_frost, [(c.buffer(make_frost(g, flower.frost).tobytes()), "4f 8x", "a")])
+        frost_buf = c.buffer(make_frost(g, flower.frost, cfg["frost_grains"], cfg["frost_haze"]).tobytes())
+        self.v_frost = c.vertex_array(self.p_frost, [(frost_buf, "4f 8x", "a")])
         self.sprite_buf = c.buffer(reserve=MAX_SPRITES * 32)
         self.v_sprite = c.vertex_array(self.p_sprite, [(self.sprite_buf, "4f 4f", "a", "b")])
         self.v_ice = c.vertex_array(self.p_ice, [])
         self.p_gem["PL"].write(BODY.astype("f4").tobytes())
         self.p_grain["PL"].write(BODY.astype("f4").tobytes())
+        self.put(self.p_gem, RES=(float(self.w), float(self.h)))
+        self.put(self.p_world, HALF_H=float(self.h) * 0.5)
+        self.put(self.p_sprite, HALF_RES=(float(self.w) * 0.5, float(self.h) * 0.5))
+        self.put(self.p_grain, PSCALE=self.pt_scale, GAIN=self.grain_gain)
+        self.put(self.p_frost, PSCALE=self.pt_scale, GAIN=self.frost_gain)
 
         # storage buffers: 0 triangles, 3 pose of every part, 4 field, 5 drawing order, 6 parts
         self.pose_buf = c.buffer(reserve=len(self.parts) * 48)
@@ -1633,21 +1735,24 @@ class Scene:
         self.ice_vertices = max(m["count"] for m in self.parts) * 3
         self.sort_table(flower, field)
 
-        def texture(w, h):
-            t = c.texture((w, h), 4, dtype="f2")
-            t.filter = (moderngl.LINEAR,) * 2
-            t.repeat_x = t.repeat_y = False
-            return t
-        self.hdr, self.flat = texture(W, H), texture(W, H)
-        self.mip = [texture(W >> i, H >> i) for i in range(1, 8)]
-        self.blur = [texture(W >> i, H >> i) for i in range(1, 7)]
-        self.f_hdr, self.f_flat = c.framebuffer([self.hdr]), c.framebuffer([self.flat])
-        self.f_mip, self.f_blur = [c.framebuffer([t]) for t in self.mip], [c.framebuffer([t]) for t in self.blur]
-        self.f_ms = c.framebuffer([c.renderbuffer((W, H), 4, samples=8, dtype="f2")])
-        self.f_out = c.framebuffer([c.texture((W, H), 4, dtype="f1")])
+        # precompute petal hinge skew matrices (saves numpy work every frame)
+        self._hinge = []
+        self._pose_arr = np.zeros((len(self.parts), 3, 4), "f4")
+        self._pose_arr[:, :3, :3] = np.eye(3, dtype="f4")
+        self._eye3 = np.eye(3)
+        self._hinge_o = np.array([0, .03, 0])
+        for p, m in enumerate(self.parts):
+            if m["kind"] == "petal":
+                kk = np.array([-math.sin(m["yaw"]), 0, math.cos(m["yaw"])])
+                K = np.array([[0, -kk[2], kk[1]], [kk[2], 0, -kk[0]], [-kk[1], kk[0], 0]])
+                self._hinge.append((p, m["ring"], K, K @ K))
+
+        self.hdr = self.flat = self.f_hdr = self.f_flat = self.f_ms = self.f_out = None
+        self.mip, self.blur, self.f_mip, self.f_blur = [], [], [], []
+        self._alloc_targets()
 
         # snow falls exactly one height per loop, so it is back in place at the seam
-        g, n = np.random.default_rng(14), SNOW
+        g, n = np.random.default_rng(14), cfg["snow"]
         self.snow = np.column_stack([g.uniform(-11, 11, n), g.uniform(0, SNOW_TOP, n), g.uniform(-22, 6.5, n)])
         self.snow_size = 3.4 + 8.5 * g.random(n) ** 3
         self.snow_phase, self.snow_sway = g.uniform(0, 2 * math.pi, (n, 3)), g.uniform(.06, .22, (n, 2))
@@ -1662,6 +1767,80 @@ class Scene:
             if b in free:
                 free.remove(b)
             self.aim.append(az + math.remainder(b - az, 2 * math.pi))
+
+    def _target_size(self, aspect):
+        """Keep total pixel count constant for the quality preset while matching any aspect ratio."""
+        budget = (W * self.scale) * (H * self.scale)
+        asp = max(0.35, min(3.5, float(aspect)))
+        h = math.sqrt(budget / asp)
+        w = h * asp
+        return max(2, int(round(w / 2)) * 2), max(2, int(round(h / 2)) * 2)
+
+    def _release_targets(self):
+        for obj in (self.f_hdr, self.hdr, self.f_flat, self.flat, self.f_ms, self.f_out,
+                    *self.f_mip, *self.mip, *self.f_blur, *self.blur):
+            if obj is not None:
+                try:
+                    obj.release()
+                except Exception:
+                    pass
+        self.hdr = self.flat = self.f_hdr = self.f_flat = self.f_ms = self.f_out = None
+        self.mip, self.blur, self.f_mip, self.f_blur = [], [], [], []
+
+    def _alloc_targets(self):
+        c = self.ctx
+
+        def texture(w, h):
+            t = c.texture((max(1, w), max(1, h)), 4, dtype="f2")
+            t.filter = (moderngl.LINEAR,) * 2
+            t.repeat_x = t.repeat_y = False
+            return t
+
+        self.hdr = texture(self.w, self.h)
+        self.f_hdr = c.framebuffer([self.hdr])
+        self.msaa = self.cfg["msaa"]
+        if self.msaa > 0:
+            self.flat = texture(self.w, self.h)
+            self.f_flat = c.framebuffer([self.flat])
+            self.f_ms = c.framebuffer([c.renderbuffer((self.w, self.h), 4, samples=self.msaa, dtype="f2")])
+        bl = self.bloom_levels
+        self.mip = [texture(self.w >> i, self.h >> i) for i in range(1, bl + 2)]
+        self.blur = [texture(self.w >> i, self.h >> i) for i in range(1, bl + 1)]
+        self.f_mip = [c.framebuffer([t]) for t in self.mip]
+        self.f_blur = [c.framebuffer([t]) for t in self.blur]
+        if not self.direct:
+            self.f_out = c.framebuffer([c.texture((self.w, self.h), 4, dtype="f1")])
+
+    def set_viewport_size(self, win_w, win_h):
+        """Adapt internal render targets cleanly when the window resizes or rotates."""
+        asp = win_w / max(1, win_h)
+        nw, nh = self._target_size(asp)
+        if nw == self.w and nh == self.h:
+            return
+        self.aspect = asp
+        self.w, self.h = nw, nh
+        self.pt_scale = min(self.w, self.h) / 1080.0
+        self._release_targets()
+        self._alloc_targets()
+        self.put(self.p_gem, RES=(float(self.w), float(self.h)))
+        self.put(self.p_world, HALF_H=float(self.h) * 0.5)
+        self.put(self.p_sprite, HALF_RES=(float(self.w) * 0.5, float(self.h) * 0.5))
+        self.put(self.p_grain, PSCALE=self.pt_scale)
+        self.put(self.p_frost, PSCALE=self.pt_scale)
+
+    def release(self):
+        """Release GPU objects so quality can be switched live cleanly."""
+        self._release_targets()
+        for obj in (self.v_grain, self.v_field, self.v_frost, self.v_sprite, self.v_ice,
+                    self.pose_buf, self.order_buf, self.sprite_buf, *self.ssbo.values(),
+                    *self.full.values(),
+                    self.p_grain, self.p_frost, self.p_sprite, self.p_ice,
+                    self.p_gem, self.p_world, self.p_copy, self.p_down, self.p_up, self.p_final):
+            if obj is not None:
+                try:
+                    obj.release()
+                except Exception:
+                    pass
 
     def sort_table(self, flower, field):
         """world position of every petal of every flower, to draw the see-through ice back to front"""
@@ -1749,38 +1928,35 @@ class Scene:
 
     def pose_petals(self, t, beat):
         """petals swing open on a hinge at their base, breathe, and close a little on a heartbeat"""
-        M = np.zeros((len(self.parts), 3, 4))
+        M = self._pose_arr
         live = float(ease(3.5, 5, t)) * (1 - float(ease(7.6, 8.6, t)))
-        for p, m in enumerate(self.parts):
-            R, c = np.eye(3), np.zeros(3)
-            if m["kind"] == "petal":
-                opened = float(ease(.8 + .909 * m["ring"], 3.9 + .5 * m["ring"], t))
-                a = math.radians((1 - opened) * 7 + live * .55 * math.sin(t * 2.1 + p * 1.7) - 1.5 * beat)
-                k = np.array([-math.sin(m["yaw"]), 0, math.cos(m["yaw"])])
-                K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
-                R = R + math.sin(a) * K + (1 - math.cos(a)) * K @ K
-                o = np.array([0, .03, 0])
-                c = o - R @ o
-            M[p, :, :3] = R.T
-            M[p, :, 3] = -R.T @ c
-        self.pose_buf.write(M.astype("f4").tobytes())
+        o, I = self._hinge_o, self._eye3
+        for p, ring, K, K2 in self._hinge:
+            opened = float(ease(.8 + .909 * ring, 3.9 + .5 * ring, t))
+            a = math.radians((1 - opened) * 7 + live * .55 * math.sin(t * 2.1 + p * 1.7) - 1.5 * beat)
+            R = I + math.sin(a) * K + (1 - math.cos(a)) * K2
+            c = o - R @ o
+            RT = R.T
+            M[p, :, :3] = RT
+            M[p, :, 3] = -RT @ c
+        self.pose_buf.write(M.tobytes())
 
     # ---- sprites
-    @staticmethod
-    def project(p, cam):
+    def project(self, p, cam):
         eye, w, u, v = cam
         q = p - eye
         z = q @ w
-        return ((q @ u) / z / (TAN * W / H) + 1) * W / 2, (1 - (q @ v) / z / TAN - SHIFT) * H / 2, z
+        return ((q @ u) / z / (TAN * self.w / self.h) + 1) * self.w / 2, (1 - (q @ v) / z / TAN - SHIFT) * self.h / 2, z
 
     def sprites(self, t, cam, pose):
         """snow and snowflakes as (x, y, size, turn, color, alpha)"""
-        f, (R, c), out = self.flakes, pose, []
+        f, (R, c), out, sc = self.flakes, pose, [], self.pt_scale
 
         def add(p, size, rot, color, alpha):
             x, y, z = self.project(p, cam)
             n = len(x)
-            out.append(np.column_stack([x, y, size * 5.0 / z, rot, np.tile(color, (n, 1)), np.broadcast_to(alpha, n)]))
+            out.append(np.column_stack([x, y, size * 5.0 * sc / z, rot, np.tile(color, (n, 1)),
+                                        np.broadcast_to(alpha, n)]))
         m = f.on & (t >= f.born) & (t < f.land)
         if m.any():
             age = t - f.born[m]
@@ -1815,13 +1991,15 @@ class Scene:
         m = (p - cam[0]) @ cam[1] > .7
         p = p[m]
         x, y, z = self.project(p, cam)
-        size = self.snow_size[m] * 5 / z
-        al = .50 * np.clip((z - .7) / .9, 0, 1) * np.clip(size / 5, .10, 1) ** 1.3
+        size = self.snow_size[m] * 5 * self.pt_scale / z
+        al = .50 * np.clip((z - .7) / .9, 0, 1) * np.clip(size / max(1.5, 5 * self.pt_scale), .10, 1) ** 1.3
         al *= np.clip(p[:, 1] / .25, 0, 1) * np.clip((SNOW_TOP - p[:, 1]) / .8, 0, 1)
-        al *= np.where(size > 16, np.clip(1.5 - size / 60, .35, 1), 1)
-        on = (x > -40) & (x < W + 40) & (y > -40) & (y < H + 40)
+        al *= np.where(size > 16 * self.pt_scale, np.clip(1.5 - size / max(10., 60 * self.pt_scale), .35, 1), 1)
+        pad = 40 * self.pt_scale
+        on = (x > -pad) & (x < self.w + pad) & (y > -pad) & (y < self.h + pad)
         rot = self.snow_phase[m, 2] + self.snow_spin[m] * a
-        return np.column_stack([x, y, np.minimum(size, 46), rot, np.tile((.45, .75, 1.), (len(x), 1)), al])[on]
+        return np.column_stack([x, y, np.minimum(size, 46 * self.pt_scale), rot,
+                                np.tile((.45, .75, 1.), (len(x), 1)), al])[on]
 
     # ---- drawing
     def quad(self, p):
@@ -1831,40 +2009,51 @@ class Scene:
         """the solid flowers, sorted back to front, first their reflection and then themselves"""
         c, n = self.ctx, len(self.parts)
         far = len(self.ids) if t > BEATS[0] else n
-        self.f_ms.use()
-        c.clear(0, 0, 0, 0)
+        if self.f_ms is not None:
+            self.f_ms.use()
+            c.clear(0, 0, 0, 0)
+        else:
+            self.f_hdr.use()
         c.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
-        for mir in (mirror * 1.15, 0.):
-            p = self.where[:far] * ((1, -1, 1) if mir else (1, 1, 1))
-            z = (self.root[:far] - cam[0]) @ cam[1]
+        mirs = (mirror * 1.15, 0.) if (mirror > 0.01 and self.cfg["mirror_grains"]) else (0.,)
+        for mir in mirs:
+            # On medium/low presets, only reflect the main flower (skips thousands of field instances)
+            cnt = far if (not mir or self.cfg["mirror_field"]) else n
+            p = self.where[:cnt] * ((1, -1, 1) if mir else (1, 1, 1))
+            z = (self.root[:cnt] - cam[0]) @ cam[1]
             o = np.lexsort((-((p - cam[0]) @ cam[1]), -np.round(z, 3)))
-            self.order_buf.write(self.ids[:far][o].tobytes())
+            self.order_buf.write(self.ids[:cnt][o].tobytes())
             self.put(self.p_ice, MIR=mir, FIRST=0, TFREE=T_FREE, **shared)
-            self.v_ice.render(moderngl.TRIANGLES, vertices=self.ice_vertices, instances=far)
-        c.copy_framebuffer(self.f_flat, self.f_ms)
-        self.f_hdr.use()
-        self.flat.use(0)
-        self.put(self.p_copy, S=0)
-        self.quad(self.p_copy)
+            self.v_ice.render(moderngl.TRIANGLES, vertices=self.ice_vertices, instances=cnt)
+        if self.f_ms is not None:
+            c.copy_framebuffer(self.f_flat, self.f_ms)
+            self.f_hdr.use()
+            self.flat.use(0)
+            self.put(self.p_copy, S=0)
+            self.quad(self.p_copy)
         c.blend_func = moderngl.ONE, moderngl.ONE
 
     def draw_grains(self, t, mirror):
         dim = curve(t, (3.9, 1.), (6.2, .66), (9.8, .66), (11.6, 1.))
+        m_main = (0., mirror) if self.cfg["mirror_grains"] else (0.,)
         for mode, on in ((0, t < 1.7), (1, t > .62)):
-            for mir in (0., mirror) if on else ():
+            for mir in m_main if on else ():
                 self.put(self.p_grain, MODE=mode, MIR=mir, WGT=dim)
                 self.v_grain.render(moderngl.POINTS)
         if BEATS[0] < t < FIELD_END:
             first = 0
-            for num, n in FIELD:
+            m_field = (0., mirror) if self.cfg["mirror_field"] else (0.,)
+            for num, n in self.cfg["field"]:
                 num = min(num, self.flowers - first)
-                for mir in (0., mirror):
+                if num <= 0:
+                    continue
+                for mir in m_field:
                     self.put(self.p_grain, MODE=2, MIR=mir, BASE=first, WGT=self.count / n)
                     self.v_field.render(moderngl.POINTS, vertices=n, instances=num)
                 first += num
 
-    def finish(self):
-        """bloom, tone mapping, read back"""
+    def finish(self, viewport=None):
+        """bloom, tone mapping, optional direct-to-screen display or readback"""
         src = self.hdr
         for tex, fb in zip(self.mip, self.f_mip):
             fb.use()
@@ -1872,21 +2061,30 @@ class Scene:
             self.put(self.p_down, S=0)
             self.quad(self.p_down)
             src = tex
-        for i in range(5, -1, -1):
+        for i in range(self.bloom_levels - 1, -1, -1):
             self.f_blur[i].use()
             src.use(0)
             self.mip[i].use(1)
             self.put(self.p_up, S=0, B=1, K=.62)
             self.quad(self.p_up)
             src = self.blur[i]
+        if self.direct:
+            self.ctx.screen.use()
+            self.ctx.viewport = viewport or (0, 0, self.w, self.h)
+            self.ctx.clear(0.002, 0.004, 0.012, 1.0)
+            self.hdr.use(0)
+            src.use(1)
+            self.put(self.p_final, S=0, B=1)
+            self.quad(self.p_final)
+            return None
         self.f_out.use()
         self.hdr.use(0)
         src.use(1)
         self.put(self.p_final, S=0, B=1)
         self.quad(self.p_final)
-        return np.frombuffer(self.f_out.read(components=3), "u1").reshape(H, W, 3)[::-1].copy()
+        return np.frombuffer(self.f_out.read(components=3), "u1").reshape(self.h, self.w, 3)[::-1].copy()
 
-    def render(self, t):
+    def render(self, t, viewport=None):
         c, early = self.ctx, t < 6
         pose, cam = self.crystal(t), self.camera(t)
 
@@ -1934,7 +2132,7 @@ class Scene:
             else float(ease(13.4, 15., t))
 
         eye, w, u, v = (tuple(k) for k in cam)
-        view = dict(EYE=eye, CW_=w, CU=u, CV=v, ASP=W / H, TF=TAN, SHY=SHIFT, T=t, CC=tuple(pose[1]),
+        view = dict(EYE=eye, CW_=w, CU=u, CV=v, ASP=self.w / self.h, TF=TAN, SHY=SHIFT, T=t, CC=tuple(pose[1]),
                     CR=tuple(pose[0].T.flatten()), SOL=solid, BA=beat, PH=phase)
         plant = dict(GROW=grown(t), HI=glow, HP=tuple(heart))
         self.put(self.p_grain, RING=ring if ring_light > .015 else -50., OPN=opened, **plant, **view)
@@ -1944,6 +2142,7 @@ class Scene:
         self.put(self.p_gem, MK=.30, HI=1., SA=shard_ice, **view)
 
         self.f_hdr.use()
+        c.viewport = (0, 0, self.w, self.h)
         c.disable(moderngl.BLEND)
         self.quad(self.p_world)
         if t < 1.8 or t > SOLID0 - .1:
@@ -1960,33 +2159,47 @@ class Scene:
         self.draw_grains(t, mirror)
         self.v_sprite.render(moderngl.POINTS, vertices=self.sprites(t, cam, pose))
         c.disable(moderngl.BLEND)
-        return self.finish()
+        return self.finish(viewport=viewport)
 
 
 # --------------------------------------------------------------- run
+def fit_viewport(win_w, win_h):
+    """Centered 9:16 viewport inside any window size."""
+    aspect = W / H
+    if win_w / max(1, win_h) > aspect:
+        vh = win_h
+        vw = int(round(vh * aspect))
+    else:
+        vw = win_w
+        vh = int(round(vw / aspect))
+    return ((win_w - vw) // 2, (win_h - vh) // 2, vw, vh)
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--scale", type=float, default=None, help="live window scale")
+    ap.add_argument("--scale", type=float, default=None, help="windowed mode scale")
+    ap.add_argument("--windowed", action="store_true", help="start in a resizable window instead of fullscreen")
+    ap.add_argument("--quality", choices=("auto", *PRESET_ORDER), default="auto",
+                    help="render quality preset (auto picks based on GPU)")
     ap.add_argument("--snap", help="save PNGs at these seconds and exit, e.g. 0,2.3,9.3")
     ap.add_argument("--out", default="snaps", help="output folder for --snap")
     ap.add_argument("--video", help="save as 60 fps mp4 (needs ffmpeg)")
     args = ap.parse_args()
 
-    t0 = time.perf_counter()
-    sc = Scene()
-    print(f"ready in {time.perf_counter() - t0:.1f}s, {sc.gpu}")
+    if args.snap or args.video:
+        t0 = time.perf_counter()
+        sc = Scene(quality=args.quality)
+        print(f"ready in {time.perf_counter() - t0:.1f}s, {sc.gpu}, quality={sc.quality} ({sc.w}x{sc.h})")
 
-    if args.snap:
-        os.makedirs(args.out, exist_ok=True)
-        for s in sorted(float(v) for v in args.snap.split(",")):
-            p = os.path.join(args.out, f"ice_flower_{s:05.2f}.png")
-            pygame.image.save(pygame.image.frombuffer(sc.render(s % T_END).tobytes(), (W, H), "RGB"), p)
-            print(f"saved {p}")
-        return
+        if args.snap:
+            os.makedirs(args.out, exist_ok=True)
+            for s in sorted(float(v) for v in args.snap.split(",")):
+                p = os.path.join(args.out, f"ice_flower_{s:05.2f}.png")
+                pygame.image.save(pygame.image.frombuffer(sc.render(s % T_END).tobytes(), (sc.w, sc.h), "RGB"), p)
+                print(f"saved {p}")
+            return
 
-    if args.video:
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-               "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+               "-s", f"{sc.w}x{sc.h}", "-r", str(FPS), "-i", "-",
                "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-colorspace", "bt709",
                "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
                "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p",
@@ -2003,22 +2216,133 @@ def main():
         print(f"\nwrote {args.video} ({time.perf_counter() - t1:.1f}s)")
         return
 
+    # Fullscreen-by-default, edge-to-edge native aspect ratio (zero black bars on any monitor!)
+    # Low-latency audio pre-init (~11 ms buffer instead of default ~100 ms)
+    try:
+        pygame.mixer.pre_init(44100, -16, 2, 512)
+    except Exception:
+        pass
     pygame.init()
-    scale = args.scale or min(1.0, (pygame.display.Info().current_h - 120) / H)
-    win = pygame.display.set_mode((int(W * scale), int(H * scale)))
-    pygame.display.set_caption("ice flower")
+    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 4)
+    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
+    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+    info = pygame.display.Info()
+    desk_size = (max(640, info.current_w), max(480, info.current_h))
+    win_scale = args.scale or 0.78
+    win_size = (max(480, int(desk_size[0] * win_scale)), max(360, int(desk_size[1] * win_scale)))
+    fullscreen = not args.windowed
+    flags = pygame.OPENGL | pygame.DOUBLEBUF
+    if fullscreen:
+        cur_w, cur_h = desk_size
+        pygame.display.set_mode(desk_size, flags | pygame.FULLSCREEN)
+    else:
+        cur_w, cur_h = win_size
+        pygame.display.set_mode(win_size, flags | pygame.RESIZABLE)
+    ctx = moderngl.create_context(require=430)
+
+    def current_drawable_size():
+        dw, dh = pygame.display.get_window_size()
+        return max(1, dw), max(1, dh)
+
+    cur_w, cur_h = current_drawable_size()
+    t0 = time.perf_counter()
+    sc = Scene(quality=args.quality, ctx=ctx, direct=True, aspect=cur_w / cur_h)
+    print(f"ready in {time.perf_counter() - t0:.1f}s, {sc.gpu}, quality={sc.quality} ({sc.w}x{sc.h} -> {cur_w}x{cur_h})")
+    pygame.display.set_caption(
+        f"ice flower  [{sc.quality} {sc.w}x{sc.h}]  F/F11=fullscreen  Space=restart  P=pause  M=mute  1-4=quality  Esc=quit"
+    )
+
+    # Preload song.mp3 before scene warmup, then start song + frame 0 together
+    has_music, muted = False, False
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for name in ("song.mp3", "song.ogg", "song.wav", "song.m4a"):
+        song_path = os.path.join(base_dir, name)
+        if os.path.exists(song_path):
+            try:
+                if not pygame.mixer.get_init():
+                    pygame.mixer.init(44100, -16, 2, 512)
+                pygame.mixer.music.load(song_path)
+                has_music = True
+                print(f"loaded {name}")
+            except Exception as exc:
+                print(f"audio unavailable ({exc})")
+            break
+
+    # Warm up shaders on frame 0 so there is zero hiccup right when the song begins
+    sc.render(0.0, viewport=(0, 0, cur_w, cur_h))
+    pygame.display.flip()
+    if has_music:
+        pygame.mixer.music.play(-1)
+        print("playing song in loop")
+
     clock = pygame.time.Clock()
-    start = time.perf_counter()
+    elapsed, paused, last = 0.0, False, time.perf_counter()
+    frames_fps, fps_t0 = 0, last
     while True:
+        now = time.perf_counter()
+        dt = now - last
+        last = now
         for e in pygame.event.get():
             if e.type == pygame.QUIT or (e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE):
+                if has_music:
+                    try:
+                        pygame.mixer.music.stop()
+                    except Exception:
+                        pass
+                sc.release()
+                pygame.quit()
                 return
-            if e.type == pygame.KEYDOWN and e.key == pygame.K_SPACE:
-                start = time.perf_counter()
-        im = sc.render((time.perf_counter() - start) % T_END)
-        surf = pygame.image.frombuffer(im.tobytes(), (W, H), "RGB")
-        win.blit(pygame.transform.smoothscale(surf, win.get_size()), (0, 0))
+            if e.type == pygame.VIDEORESIZE:
+                cur_w, cur_h = max(1, e.w), max(1, e.h)
+                sc.set_viewport_size(cur_w, cur_h)
+            elif e.type == getattr(pygame, "WINDOWSIZECHANGED", -1):
+                cur_w, cur_h = max(1, e.x), max(1, e.y)
+                sc.set_viewport_size(cur_w, cur_h)
+            elif e.type == pygame.KEYDOWN:
+                if e.key == pygame.K_SPACE:
+                    elapsed = 0.0
+                elif e.key == pygame.K_p:
+                    paused = not paused
+                    if has_music:
+                        if paused:
+                            pygame.mixer.music.pause()
+                        else:
+                            pygame.mixer.music.unpause()
+                elif e.key == pygame.K_m and has_music:
+                    muted = not muted
+                    pygame.mixer.music.set_volume(0.0 if muted else 1.0)
+                elif e.key in (pygame.K_f, pygame.K_F11):
+                    fullscreen = not fullscreen
+                    if fullscreen:
+                        pygame.display.set_mode(desk_size, flags | pygame.FULLSCREEN)
+                    else:
+                        pygame.display.set_mode(win_size, flags | pygame.RESIZABLE)
+                    cur_w, cur_h = current_drawable_size()
+                    sc.set_viewport_size(cur_w, cur_h)
+                elif e.key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4):
+                    qname = PRESET_ORDER[e.key - pygame.K_1]
+                    if qname != sc.quality:
+                        sc.release()
+                        cur_w, cur_h = current_drawable_size()
+                        sc = Scene(quality=qname, ctx=ctx, direct=True, aspect=cur_w / cur_h)
+                        print(f"switched to quality={sc.quality} ({sc.w}x{sc.h} -> {cur_w}x{cur_h})")
+        if not paused:
+            elapsed = (elapsed + dt) % T_END
+        # Always sync with the actual window drawable size so maximize/snap fills 100% edge-to-edge
+        dw, dh = current_drawable_size()
+        if dw != cur_w or dh != cur_h:
+            cur_w, cur_h = dw, dh
+            sc.set_viewport_size(cur_w, cur_h)
+        sc.render(elapsed, viewport=(0, 0, cur_w, cur_h))
         pygame.display.flip()
+        frames_fps += 1
+        if now - fps_t0 >= 0.5:
+            fps = frames_fps / (now - fps_t0)
+            state = " [PAUSED]" if paused else (" [MUTED]" if muted else "")
+            pygame.display.set_caption(
+                f"ice flower  [{sc.quality} {sc.w}x{sc.h} | {fps:.0f} FPS]{state}  F/F11=fullscreen  Space=restart  P=pause  M=mute  1-4=quality"
+            )
+            frames_fps, fps_t0 = 0, now
         clock.tick(FPS)
 
 

@@ -1,4 +1,6 @@
 __pycache__/
 .venv/
 snaps/
+snaps_opt/
+snaps_wide/
 *.mp4
