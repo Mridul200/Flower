@@ -13,7 +13,7 @@
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
     overflow: hidden; background: #030812;
-    touch-action: manipulation;
+    touch-action: none;
     user-select: none; -webkit-user-select: none;
   }
   canvas#gl {
@@ -141,9 +141,22 @@ if (!gl) {
 const extCBF = gl.getExtension("EXT_color_buffer_float");
 const extCBHF = gl.getExtension("EXT_color_buffer_half_float");
 const extLinearHalf = gl.getExtension("OES_texture_half_float_linear");
-const useHalf = !!(extCBF || extCBHF);
+// Test real FBO completeness so iOS/Android never fall back to broken/muddy textures!
+let useHalf = false;
+if (extCBF || extCBHF) {
+  try {
+    const tt = gl.createTexture(), ff = gl.createFramebuffer();
+    gl.bindTexture(gl.TEXTURE_2D, tt);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 4, 4, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, ff);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tt, 0);
+    useHalf = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteTexture(tt); gl.deleteFramebuffer(ff);
+  } catch { useHalf = false; }
+}
 const hdrIF = useHalf ? gl.RGBA16F : gl.RGBA8;
-const hdrType = useHalf ? (extCBF ? gl.HALF_FLOAT : gl.HALF_FLOAT) : gl.UNSIGNED_BYTE;
+const hdrType = useHalf ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
 const hdrFilter = (useHalf && !extCBF && !extLinearHalf) ? gl.NEAREST : gl.LINEAR;
 
 let gpuName = "";
@@ -154,10 +167,10 @@ try {
 
 function autoQuality() {
   const s = (gpuName || "").toLowerCase();
-  const cores = navigator.hardwareConcurrency || 4;
-  if (isMobile || /mali|adreno|powervr|swiftshader|llvmpipe|software/.test(s)) {
-    return (cores >= 8 && Math.min(screen.width, screen.height) >= 700) ? "medium" : "low";
-  }
+  const realPx = Math.min(screen.width, screen.height) * (window.devicePixelRatio || 1);
+  if (/swiftshader|llvmpipe|software/.test(s)) return "low";
+  // Modern phones (iPhone/Android 1080p+) should ALWAYS run crisp "medium", not blurry 300px "low"!
+  if (isMobile) return realPx >= 700 ? "medium" : "low";
   if (/intel|uhd|iris|hd graphics|apple|vega|radeon\(tm\) graphics/.test(s)) return "medium";
   if (/rtx|gtx|rx 6|rx 7|rx 8|arc /.test(s)) return "high";
   return "medium";
@@ -465,6 +478,8 @@ function buildField(count) {
     }
     if (ok) P.push([x, z, s, g() * 6.283]);
   }
+  // Sort closest-to-camera FIRST so full 3D 17-petal ice lotuses render right in the foreground!
+  P.sort((a, b) => Math.hypot(a[0], a[1] - 4.0) - Math.hypot(b[0], b[1] - 4.0));
   const maxR = Math.max(1, ...P.map(q => Math.hypot(q[0], q[1])));
   const out = [];
   for (const [x, z, s, yaw] of P) {
@@ -741,6 +756,7 @@ void main() {
     vec4 ck = CRACKS[i];
     if (ck.z <= 0.0 || ck.z > 8.5) continue;
     vec2 dv = g - ck.xy;
+    if (dot(dv, dv) > 16.0) continue; // fast early-out for mobile GPUs!
     float r = length(dv);
     float fade = 1.0 - smoothstep(4.2, 8.5, ck.z);
     float reach = 1.75 * (1.0 - exp(-ck.z * 8.5)) * (0.78 + 0.42 * ck.w);
@@ -1618,11 +1634,13 @@ function buildTier(q) {
 
 function resize() {
   const vw = Math.max(1, window.innerWidth), vh = Math.max(1, window.innerHeight);
-  const dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 1.75);
+  const dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.75 : 1.75);
   const s = res ? res.cfg.scale * dynScale : 1.0;
-  const maxDim = isMobile ? 960 : 1440;
-  let rw = Math.max(240, Math.round(vw * dpr * s));
-  let rh = Math.max(240, Math.round(vh * dpr * s));
+  const maxDim = isMobile ? 1152 : 1440;
+  // On phones ensure crisp minimum width (~540px) so ice veins, petals & cracks never turn muddy
+  const minW = isMobile && vh > vw ? Math.min(540, Math.round(vw * dpr)) : 320;
+  let rw = Math.max(minW, Math.round(vw * dpr * s));
+  let rh = Math.max(320, Math.round(vh * dpr * s));
   const peak = Math.max(rw, rh);
   if (peak > maxDim) { const k = maxDim / peak; rw = Math.round(rw * k); rh = Math.round(rh * k); }
   canvas.width = Math.max(1, Math.round(vw * dpr));
@@ -1637,8 +1655,8 @@ if (window.visualViewport) window.visualViewport.addEventListener("resize", resi
 
 // ------------------------------------------------------------------ rendering
 function setView(u, cam, asp, cc, cr, sol, ba, ph) {
-  // Keep the full flower inside the frame on tall narrow phones while filling widescreens edge-to-edge
-  const tf = asp < 0.72 ? TAN * (0.72 / asp) * 0.86 : TAN;
+  // Exact 9:16 portrait framing from ice_flower.py on phones (only gently widen on super-tall phones)
+  const tf = asp < 0.56 ? TAN * (0.56 / asp) : TAN;
   if (u.EYE) gl.uniform3fv(u.EYE, cam.eye);
   if (u.CW_) gl.uniform3fv(u.CW_, cam.w);
   if (u.CU) gl.uniform3fv(u.CU, cam.u);
@@ -1656,7 +1674,7 @@ function setView(u, cam, asp, cc, cr, sol, ba, ph) {
 function drawFrame(t) {
   const { rt, cfg, pWorld, pGem } = res;
   const w = rt.w, h = rt.h, asp = w / h;
-  const pscale = Math.min(w, h) / 720;
+  const pscale = Math.max(0.72, Math.min(w, h) / 560);
   const early = t < 6;
   const camBase = camera(t);
   // Blend user mouse/touch orbit, pan & zoom smoothly onto the cinematic camera!
@@ -1797,8 +1815,8 @@ function drawFrame(t) {
     gl.uniform1f(pField3D.u.A, aurora);
     gl.uniform1f(pField3D.u.LOW, night);
     gl.bindVertexArray(res.field3DVao);
-    if (activeQ === "high") {
-      gl.uniform1f(pField3D.u.MIR, mirror * 0.9);
+    if (activeQ === "high" || isMobile) {
+      gl.uniform1f(pField3D.u.MIR, mirror * 0.85);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, iceVertCount, res.field3DCount);
     }
     gl.uniform1f(pField3D.u.MIR, 0.0);
@@ -1923,7 +1941,7 @@ function spawnCrackAt(clientX, clientY) {
   const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
   const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
   const asp = rect.width / Math.max(1, rect.height);
-  const tf = asp < 0.72 ? TAN * (0.72 / asp) * 0.86 : TAN;
+  const tf = asp < 0.56 ? TAN * (0.56 / asp) : TAN;
   const camBase = camera(elapsed);
   const rel = sub3(camBase.eye, [0, 0.28, 0]);
   const bDist = Math.hypot(rel[0], rel[1], rel[2]);
@@ -2184,11 +2202,13 @@ function loop(now) {
     fpsFrames = 0; fpsTimer = now;
     autoCooldown = Math.max(0, autoCooldown - 0.4);
     if (mode === "auto" && autoCooldown <= 0) {
-      if (smoothedFps < 42) {
-        if (dynScale > 0.56) { dynScale = Math.max(0.50, dynScale - 0.14); resize(); autoCooldown = 0.8; }
-        else if (activeQ === "high") { dynScale = 1.0; buildTier("medium"); autoCooldown = 1.2; }
-        else if (activeQ === "medium") { dynScale = 1.0; buildTier("low"); autoCooldown = 1.2; }
-      } else if (smoothedFps > 57 && dynScale < 1.0) {
+      const lowThr = isMobile ? 28 : 40;
+      const minScale = isMobile ? 0.65 : 0.50;
+      if (smoothedFps < lowThr) {
+        if (dynScale > minScale + 0.06) { dynScale = Math.max(minScale, dynScale - 0.12); resize(); autoCooldown = 1.0; }
+        else if (activeQ === "high") { dynScale = 1.0; buildTier("medium"); autoCooldown = 1.5; }
+        else if (activeQ === "medium" && !isMobile) { dynScale = 1.0; buildTier("low"); autoCooldown = 1.5; }
+      } else if (smoothedFps > 55 && dynScale < 1.0) {
         dynScale = Math.min(1.0, dynScale + 0.08); resize(); autoCooldown = 2.0;
       }
     }
